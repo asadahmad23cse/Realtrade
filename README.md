@@ -4,6 +4,12 @@
 
 ---
 
+## Status (January 2027)
+
+- **Research and paper trading only.** Live brokers are blocked in code.
+- **No strategy here has a proven edge yet.** See [docs/research](docs/research/README.md) for what was tested and what failed.
+- Much of the description below is design. The optimiser, cross-sectional model, decay monitor and Transformer exist in code but are not used by the trading loop.
+
 ## Architecture (15 Layers)
 
 ```

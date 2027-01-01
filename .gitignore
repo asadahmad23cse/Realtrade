@@ -4,3 +4,6 @@
 __pycache__/
 **/__pycache__/
 data/*.db
+
+# Downloaded market history and experiment outputs (rebuildable, never commit)
+data/research/

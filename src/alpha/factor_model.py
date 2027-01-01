@@ -19,13 +19,13 @@ Signal:      alpha_score > 0.30 → BUY
 """
 
 import logging
+from functools import lru_cache
 
 import numpy as np
 import pandas as pd
 
 from src.alpha.orderbook import OrderFlowAnalyser
 from src.features.hurst import hurst_factor_multiplier
-from src.utils.math_utils import bootstrap_confidence_interval
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +54,9 @@ def _rolling_ic(factor: pd.Series, fwd_ret: pd.Series, window: int = IC_WINDOW) 
 
     combined.columns = ["f", "r"]
     ic = combined["f"].rolling(window).corr(combined["r"])
-    return ic.reindex(factor.index).fillna(0.0)
+    # The newest bar has no forward return yet, so it carries the last known IC.
+    # Filling it with 0 would zero every weight on the only bar that is scored.
+    return ic.reindex(factor.index).ffill().fillna(0.0)
 
 
 def _bootstrap_ic_ci(factor: pd.Series, fwd_ret: pd.Series, window: int = 126) -> tuple[float, float, float]:
@@ -62,21 +64,28 @@ def _bootstrap_ic_ci(factor: pd.Series, fwd_ret: pd.Series, window: int = 126) -
     if len(combined) < 10:
         return 0.0, 0.0, 0.0
 
-    def _corr_stat(sample_idx: np.ndarray) -> float:
-        sample_idx = np.asarray(sample_idx, dtype=int)
-        sampled = combined.iloc[sample_idx]
-        lhs = sampled["f"].values
-        rhs = sampled["r"].values
-        if len(lhs) < 2 or len(rhs) < 2 or np.std(lhs) == 0 or np.std(rhs) == 0:
-            return 0.0
-        return float(np.corrcoef(lhs, rhs)[0, 1])
+    lhs = combined["f"].to_numpy(dtype=float)
+    rhs = combined["r"].to_numpy(dtype=float)
+    idx = _bootstrap_indices(len(combined))
+    samples = _row_corr(lhs[idx], rhs[idx])
+    center = float(_row_corr(lhs[None, :], rhs[None, :])[0])
+    return center, float(np.quantile(samples, 0.025)), float(np.quantile(samples, 0.975))
 
-    return bootstrap_confidence_interval(
-        np.arange(len(combined)),
-        n_bootstrap=1000,
-        confidence=0.95,
-        statistic=_corr_stat,
-    )
+
+@lru_cache(maxsize=32)
+def _bootstrap_indices(n: int, n_bootstrap: int = 1000) -> np.ndarray:
+    rng = np.random.default_rng(42)
+    return np.stack([rng.choice(n, size=n, replace=True) for _ in range(n_bootstrap)])
+
+
+def _row_corr(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Pearson correlation of each row pair; 0 where either row is constant."""
+    flat = (np.ptp(x, axis=1) == 0) | (np.ptp(y, axis=1) == 0)
+    x = x - x.mean(axis=1, keepdims=True)
+    y = y - y.mean(axis=1, keepdims=True)
+    denom = np.sqrt((x * x).sum(axis=1) * (y * y).sum(axis=1))
+    flat |= denom == 0
+    return np.where(flat, 0.0, (x * y).sum(axis=1) / np.where(flat, 1.0, denom))
 
 
 def _turnover_penalty(factor: pd.Series, lookback: int = 60) -> tuple[float, float]:

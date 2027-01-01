@@ -125,9 +125,9 @@ class CostModel:
 
         Returns
         -------
-        net_alpha_score : float  — alpha after cost deduction
+        net_alpha_score : float  — alpha after cost deduction, same sign as alpha_score
         cost_pct       : float  — estimated cost %
-        is_viable      : bool   — True if net alpha > 0
+        is_viable      : bool   — True if alpha strength exceeds cost
         """
         cost = self.estimate(
             asset_class,
@@ -140,8 +140,10 @@ class CostModel:
         # alpha_score in [-1, 1]; cost in percent scaled to same order
         # Map cost to alpha units: 1% cost ≈ 0.01 alpha deduction
         cost_in_alpha_units = cost / 100.0
-        net = alpha_score - cost_in_alpha_units
-        return round(net, 4), cost, net > 0
+        # SELL scores are negative: compare strength, then restore the direction.
+        net = abs(alpha_score) - cost_in_alpha_units
+        signed_net = net if alpha_score >= 0 else -net
+        return round(signed_net, 4), cost, net > 0
 
     def update_eta(self, eta: float) -> None:
         self.eta = max(float(eta), 0.0)

@@ -10,6 +10,7 @@ Provides queries for:
 
 import json
 import logging
+from datetime import datetime, timezone
 from pathlib import Path
 
 from sqlalchemy import create_engine, text
@@ -409,6 +410,31 @@ class SignalStore:
         with self.engine.connect() as conn:
             rows = conn.execute(sql).mappings().fetchall()
         return [dict(r) for r in rows]
+
+    def get_closed_signals(self) -> list[dict]:
+        """Fetch all closed signals, oldest first."""
+        sql = text("""
+            SELECT * FROM signals WHERE pnl_pct IS NOT NULL ORDER BY timestamp
+        """)
+        with self.engine.connect() as conn:
+            rows = conn.execute(sql).mappings().fetchall()
+        return [dict(r) for r in rows]
+
+    def get_day_end_pnl_pct(self) -> list[float]:
+        """Last total PnL % of each local calendar day before today, oldest first."""
+        sql = text("""
+            SELECT timestamp, total_pnl_pct FROM portfolio_snapshots
+            WHERE total_pnl_pct IS NOT NULL ORDER BY timestamp
+        """)
+        with self.engine.connect() as conn:
+            rows = conn.execute(sql).fetchall()
+        by_day: dict = {}
+        for stamp, pnl in rows:
+            # Snapshots are stored as naive UTC; the tracker's day is local.
+            local = datetime.fromisoformat(stamp).replace(tzinfo=timezone.utc).astimezone()
+            by_day[local.date()] = pnl
+        today = datetime.now().date()
+        return [pnl for day, pnl in sorted(by_day.items()) if day < today]
 
     def get_closed_returns(self) -> list[float]:
         """Return list of net pnl_pct for all closed signals."""

@@ -162,30 +162,21 @@ class SignalEngine:
         if signal_str == "HOLD" or not regime_allows:
             return None
 
-        print(f"Alpha: {alpha_score}")
-
         # Net-alpha gate (GAP 2): discard if transaction cost exceeds gross alpha
         final_size = position_size_pct * regime_size_mult
         low_liquidity = volume_ratio < 0.8
         
-        # TEMP DEBUG
-        skip_cost_filter = True
-        if skip_cost_filter:
-            net_alpha, cost_pct, is_viable = alpha_score, 0.0, True
-            print(f"After cost: {net_alpha}")
-            print(f"Signal: {signal_str}")
-        else:
-            net_alpha, cost_pct, is_viable = self._cost_model.net_alpha(
-                alpha_score,
-                asset_class,
-                final_size,
-                daily_vol,
-                volume_ratio,
-                regime=regime,
-                low_liquidity=low_liquidity,
-            )
-            if not is_viable:
-                return None  # cost eats the alpha — don't fire the signal
+        net_alpha, cost_pct, is_viable = self._cost_model.net_alpha(
+            alpha_score,
+            asset_class,
+            final_size,
+            daily_vol,
+            volume_ratio,
+            regime=regime,
+            low_liquidity=low_liquidity,
+        )
+        if not is_viable:
+            return None  # cost eats the alpha — don't fire the signal
 
         # ATR-based Stop Loss
         atr_mult = ATR_MULTIPLIERS.get(strength, 2.0)

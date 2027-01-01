@@ -38,6 +38,25 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
+# Real-money execution is deliberately blocked in code, not in config, so a
+# config edit alone can never send an order. Lifted only in the live phase.
+LIVE_TRADING_ENABLED = False
+
+
+class LiveTradingDisabledError(RuntimeError):
+    """Raised when a live broker is requested while live trading is blocked."""
+
+
+def _live_blocked_receipt(signal, broker: str) -> "OrderReceipt":
+    return OrderReceipt(
+        signal_id=signal.signal_id,
+        asset=signal.asset,
+        side=signal.signal,
+        status="REJECTED",
+        broker=broker,
+        error="Live trading is disabled",
+    )
+
 
 @dataclass
 class OrderReceipt:
@@ -137,7 +156,7 @@ class PaperTrader(BrokerBase):
             "take_profit": signal.take_profit,
             "position_size_pct": signal.position_size_pct,
             "open_time": datetime.utcnow(),
-            "capital_allocated": self.capital * signal.position_size_pct / 100.0,
+            "capital_allocated": self.get_equity() * signal.position_size_pct / 100.0,
         }
         self._positions[signal.signal_id] = position
         self.capital -= position["capital_allocated"]
@@ -201,6 +220,32 @@ class PaperTrader(BrokerBase):
             broker="paper",
         )
 
+    def restore(self, open_signals: list[dict], equity: float) -> None:
+        """
+        Rebuild positions from stored signals after a restart.
+
+        Allocation at entry is not stored, so it is re-derived from current
+        realised equity and the stored position size.
+        """
+        self._positions = {}
+        for row in open_signals:
+            self._positions[row["signal_id"]] = {
+                "signal_id": row["signal_id"],
+                "asset": row["asset"],
+                "asset_class": row["asset_class"],
+                "side": row["signal"],
+                "entry_price": row["entry_price"],
+                "fill_price": row.get("execution_price") or row["entry_price"],
+                "stop_loss": row["stop_loss"],
+                "take_profit": row["take_profit"],
+                "position_size_pct": row["position_size_pct"],
+                "open_time": datetime.fromisoformat(row["timestamp"]),
+                "capital_allocated": equity * row["position_size_pct"] / 100.0,
+            }
+        self.capital = equity - sum(
+            p["capital_allocated"] for p in self._positions.values()
+        )
+
     def get_equity(self) -> float:
         """Current equity = cash + mark-to-market open positions."""
         # For paper trading, we'd need current prices to MTM open positions
@@ -251,6 +296,8 @@ class ZerodhaExecutor(BrokerBase):
             logger.error("Zerodha connection failed: %s", exc)
 
     def execute(self, signal) -> OrderReceipt:
+        if not LIVE_TRADING_ENABLED:
+            return _live_blocked_receipt(signal, "zerodha")
         if self._kite is None:
             logger.warning("Zerodha: DRY RUN — not executing %s %s", signal.signal, signal.asset)
             return OrderReceipt(
@@ -343,9 +390,7 @@ class ZerodhaExecutor(BrokerBase):
 
 class BreezeExecutor(BrokerBase):
     """
-    Minimal ICICI Breeze execution stub.
-
-    Supports market-order dry runs and position queries when credentials are absent.
+    ICICI Breeze placeholder. Rejects every order: no API integration exists.
     """
 
     def __init__(self, config: dict | None = None):
@@ -353,50 +398,25 @@ class BreezeExecutor(BrokerBase):
         self._api_key = cfg.get("api_key", "")
         self._api_secret = cfg.get("api_secret", "")
         self._session_token = cfg.get("session_token", "")
-        self._positions: list[dict] = []
 
     def execute(self, signal) -> OrderReceipt:
-        if not self._api_key or not self._api_secret or not self._session_token:
-            return OrderReceipt(
-                signal_id=signal.signal_id,
-                asset=signal.asset,
-                side=signal.signal,
-                order_type="MARKET",
-                status="DRY_RUN",
-                fill_price=signal.entry_price,
-                broker="breeze",
-                error="Missing Breeze credentials",
-            )
-        self._positions.append(
-            {
-                "asset": signal.asset,
-                "quantity": signal.position_size_pct,
-                "side": signal.signal,
-            }
-        )
-        return OrderReceipt(
-            signal_id=signal.signal_id,
-            asset=signal.asset,
-            side=signal.signal,
-            order_type="MARKET",
-            status="FILLED",
-            fill_price=signal.entry_price,
-            broker="breeze",
-        )
+        # No Breeze API call exists yet, so never report a fill.
+        receipt = _live_blocked_receipt(signal, "breeze")
+        receipt.error = "Breeze execution is not implemented"
+        return receipt
 
     def cancel(self, order_id: str) -> bool:
         return False
 
     def get_open_positions(self) -> list[dict]:
-        return list(self._positions)
+        return []
 
     def close_position(self, signal_id: str, current_price: float) -> OrderReceipt:
         return OrderReceipt(
             signal_id=signal_id,
-            order_type="MARKET",
-            status="FILLED",
-            fill_price=current_price,
+            status="REJECTED",
             broker="breeze",
+            error="Breeze execution is not implemented",
         )
 
 
@@ -409,14 +429,21 @@ def create_executor(config: dict | None = None) -> BrokerBase:
     Create the appropriate executor based on config.
 
     config.execution.broker = 'paper' | 'zerodha' | 'breeze'
+    Live brokers raise LiveTradingDisabledError while LIVE_TRADING_ENABLED is
+    False; unknown names raise ValueError instead of silently using paper.
     """
     cfg = config or {}
     execution_cfg = cfg.get("execution", {})
     broker = execution_cfg.get("broker", "paper")
 
+    if broker == "paper":
+        return PaperTrader(execution_cfg)
+    if broker not in {"zerodha", "breeze"}:
+        raise ValueError(f"Unknown broker: {broker!r}")
+    if not LIVE_TRADING_ENABLED:
+        raise LiveTradingDisabledError(
+            f"Broker {broker!r} is blocked: live trading is disabled. Use 'paper'."
+        )
     if broker == "zerodha":
         return ZerodhaExecutor(execution_cfg)
-    if broker == "breeze":
-        return BreezeExecutor(execution_cfg)
-    else:
-        return PaperTrader(execution_cfg)
+    return BreezeExecutor(execution_cfg)

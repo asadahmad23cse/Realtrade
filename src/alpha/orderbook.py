@@ -138,9 +138,10 @@ class OrderFlowAnalyser:
         Micro_Price      — volume-weighted fair price offset vs close
     """
 
-    def __init__(self, vpin_buckets: int = 20, lambda_window: int = 20):
+    def __init__(self, vpin_buckets: int = 20, lambda_window: int = 20, bars_per_bucket: int = 25):
         self.vpin_buckets = vpin_buckets
         self.lambda_window = lambda_window
+        self.bars_per_bucket = bars_per_bucket
         self._lob = SyntheticOrderBook()
 
     def compute_features(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -226,19 +227,18 @@ class OrderFlowAnalyser:
 
     def _compute_vpin(self, df: pd.DataFrame, signed_volume: np.ndarray) -> np.ndarray:
         """
-        VPIN: partition total volume into equal-sized buckets,
-        compute |buy_vol – sell_vol| / bucket_vol per bucket.
+        VPIN: partition volume into buckets and compute
+        |buy_vol – sell_vol| / bucket_vol per bucket.
+
+        Bucket size comes from trailing volume only. Sizing it from the whole
+        series' total would let future bars change past values.
         """
         vpin = np.zeros(len(df))
         total_volume = df["Volume"].values.astype(float)
-        cum_vol = np.cumsum(total_volume)
-
-        if cum_vol[-1] < 1:
-            return vpin
-
-        bucket_size = cum_vol[-1] / max(self.vpin_buckets, 1)
-        if bucket_size < 1:
-            return vpin
+        bucket_sizes = (
+            pd.Series(total_volume).rolling(50, min_periods=1).mean().values
+            * self.bars_per_bucket
+        )
 
         buy_vol = np.where(signed_volume > 0, signed_volume, 0)
         sell_vol = np.where(signed_volume < 0, -signed_volume, 0)
@@ -254,7 +254,7 @@ class OrderFlowAnalyser:
             bucket_sell += sell_vol[i]
             bucket_total = bucket_buy + bucket_sell
 
-            if bucket_total >= bucket_size:
+            if bucket_total >= max(bucket_sizes[i], 1.0):
                 ratio = abs(bucket_buy - bucket_sell) / max(bucket_total, 1e-9)
                 bucket_count += 1
                 # Exponential moving average of bucket ratios

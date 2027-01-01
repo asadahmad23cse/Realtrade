@@ -9,7 +9,7 @@ Two critical statistical tests that separate real alpha from noise:
    the observed Sharpe is almost certainly inflated.
 
    DSR = Sharpe_obs - E[max(Sharpe)] under null
-   Threshold: DSR > 0.0 means the strategy likely has real alpha.
+   Threshold: p < 0.05 after allowing for the number of trials.
 
 2. Probability of Backtest Overfitting (PBO) — Bailey et al. (2015)
    Combinatorial approach:
@@ -53,6 +53,8 @@ class ResearchValidator:
         n_obs: int = 252,
         skewness: float = 0.0,
         kurtosis: float = 3.0,
+        periods_per_year: int = 252,
+        trial_sharpe_std: float | None = None,
     ) -> dict:
         """
         Compute the Deflated Sharpe Ratio.
@@ -74,29 +76,28 @@ class ResearchValidator:
         -------
         dict with: dsr, sharpe_threshold, sharpe_obs, is_significant, p_value
         """
-        if n_trials <= 0 or n_obs <= 0:
+        if n_trials <= 0 or n_obs <= 1:
             return {"dsr": 0.0, "is_significant": False, "error": "invalid inputs"}
 
-        # Expected max Sharpe under null (Euler-Mascheroni adjusted)
-        euler_m = 0.5772
-        e_max_sharpe = np.sqrt(2 * np.log(n_trials)) - (
-            (np.log(np.pi) + euler_m) / (2 * np.sqrt(2 * np.log(n_trials)))
-        )
+        # Everything below is per period: mixing annual and per-period units
+        # made the old test meaningless.
+        sr = sharpe_obs / np.sqrt(periods_per_year)
+        var_sharpe = max(1.0 - skewness * sr + (kurtosis - 1.0) / 4.0 * sr**2, 1e-10) / (n_obs - 1)
+        se_sharpe = np.sqrt(var_sharpe)
 
-        # Variance of Sharpe estimator (Lo, 2002) with non-normality correction
-        var_sharpe = (
-            1.0
-            + (skewness * sharpe_obs) / 2.0
-            + ((kurtosis - 3) * sharpe_obs**2) / 4.0
-        ) / n_obs
+        # Spread of Sharpe ratios across trials; without it, assume pure noise.
+        spread = np.sqrt(1.0 / (n_obs - 1)) if trial_sharpe_std is None else trial_sharpe_std / np.sqrt(periods_per_year)
+        euler_m = 0.5772156649
+        best_of_noise = 0.0
+        if n_trials > 1:
+            best_of_noise = spread * (
+                (1 - euler_m) * norm.ppf(1 - 1.0 / n_trials) + euler_m * norm.ppf(1 - 1.0 / (n_trials * np.e))
+            )
 
-        se_sharpe = np.sqrt(max(var_sharpe, 1e-10))
-
-        # DSR: how many SEs above the expected max
-        dsr = (sharpe_obs - e_max_sharpe) / se_sharpe
-
-        # P-value
+        # DSR here is a z-score; p_value is the chance that luck explains it.
+        dsr = (sr - best_of_noise) / se_sharpe
         p_value = 1.0 - norm.cdf(dsr)
+        e_max_sharpe = best_of_noise * np.sqrt(periods_per_year)
 
         result = {
             "dsr": round(float(dsr), 4),
@@ -105,13 +106,13 @@ class ResearchValidator:
             "n_trials": n_trials,
             "n_obs": n_obs,
             "p_value": round(float(p_value), 4),
-            "is_significant": float(dsr) > 0.0,
+            "is_significant": float(p_value) < 0.05,
         }
 
         logger.info(
             "DSR: observed Sharpe=%.3f, threshold=%.3f, DSR=%.3f, p=%.4f → %s",
             sharpe_obs, e_max_sharpe, dsr, p_value,
-            "SIGNIFICANT ✅" if dsr > 0 else "OVERFIT ❌",
+            "SIGNIFICANT ✅" if p_value < 0.05 else "OVERFIT ❌",
         )
         return result
 
