@@ -80,6 +80,21 @@ class RunnerPaperTests(unittest.TestCase):
             second.portfolio.open_positions[signal.signal_id].position_size_pct, 4.20126, places=3
         )
 
+    def test_simulated_fills_never_change_the_cost_estimate(self) -> None:
+        runner = self.start_runner()
+        runner.cfg["execution"]["eta_calibration_min_samples"] = 2
+        runner.impact_calibrator.min_samples = 2
+        before = runner.signal_engine._cost_model.eta
+        for name in ("A", "B", "C"):
+            self.assertTrue(runner._execute_and_track(make_signal(asset=name)))
+        self.assertEqual(runner.signal_engine._cost_model.eta, before)
+
+        real = broker.OrderReceipt(status="FILLED", broker="zerodha", fill_price=100.5)
+        with patch.object(runner.executor, "execute", return_value=real):
+            for name in ("D", "E"):
+                runner._execute_and_track(make_signal(asset=name))
+        self.assertNotEqual(runner.signal_engine._cost_model.eta, before)
+
     def test_unaffordable_order_is_not_tracked(self) -> None:
         runner = self.start_runner()
         self.assertFalse(runner._execute_and_track(make_signal(entry_price=9_000.0)))

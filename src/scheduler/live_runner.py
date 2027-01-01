@@ -467,6 +467,14 @@ class LiveRunner:
         if self._ws_broadcast:
             self._ws_broadcast(sig.to_dict())
 
+        if receipt.broker != "paper":
+            # Simulated fills only echo our own slippage assumption, so they can't teach us real costs.
+            self._calibrate_impact(sig)
+        self._reconcile_positions("post_order")
+        return True
+
+    def _calibrate_impact(self, sig) -> None:
+        """Re-fit the price-impact estimate from real fills."""
         self._impact_observations.append(
             {
                 "actual_slippage_pct": abs(sig.implementation_shortfall_pct),
@@ -484,8 +492,6 @@ class LiveRunner:
             if fit.get("fitted"):
                 self.signal_engine._cost_model.update_eta(fit["eta"])
                 self._log_health("cost_model", "INFO", fit["message"], fit)
-        self._reconcile_positions("post_order")
-        return True
 
     def _benchmark_ticker(self, asset_class: str) -> str:
         return {
