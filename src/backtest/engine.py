@@ -34,6 +34,7 @@ from src.features.hurst import compute_hurst
 from src.alpha.factor_model import AlphaFactorModel
 from src.alpha.regime import RegimeDetector
 from src.risk.cost_model import CostModel
+from src.risk.india_charges import rates_on, today_ist
 from src.utils.math_utils import (
     calculate_sharpe_ratio,
     calculate_sortino_ratio,
@@ -140,6 +141,24 @@ class BacktestEngine:
         self.regime_detector = RegimeDetector()
         self.cost_model = CostModel(self.cfg.get("cost_model", {}))
 
+    @staticmethod
+    def _close(trade: BacktestTrade, exit_price: float, exit_date: date, capital: float, asset_class: str) -> float:
+        """Record the exit, charge both sides of the trade, and return the change in capital."""
+        direction = 1 if trade.signal == "BUY" else -1
+        value = capital * trade.position_size_pct / 100.0
+        gross = direction * (exit_price - trade.entry_price) / trade.entry_price * 100
+        cost = 2 * trade.cost_pct  # cost_pct is for one side
+        if asset_class == "indian_stock" and trade.signal == "BUY":
+            cost += rates_on(today_ist()).demat_fee / value * 100  # flat fee for selling a holding
+        net = gross - cost
+
+        trade.exit_date = exit_date
+        trade.exit_price = exit_price
+        trade.gross_pnl_pct = round(gross, 4)
+        trade.net_pnl_pct = round(net, 4)
+        trade.outcome = "WIN" if net > 0 else "LOSS"
+        return value * net / 100.0
+
     def run(
         self,
         ticker: str,
@@ -237,28 +256,13 @@ class BacktestEngine:
 
                 if should_exit:
                     exit_price = float(next_bar["Open"])  # fill at next open
-                    gross_pnl_pct = (
-                        (exit_price - entry_price) / entry_price * 100
-                        if open_trade.signal == "BUY"
-                        else (entry_price - exit_price) / entry_price * 100
-                    )
-                    net_pnl_pct = gross_pnl_pct - open_trade.cost_pct
-                    trade_capital_gain = (
-                        capital * open_trade.position_size_pct / 100.0 * net_pnl_pct / 100.0
-                    )
-                    capital += trade_capital_gain
-
-                    open_trade.exit_date = dates[i + 1].date()
-                    open_trade.exit_price = exit_price
-                    open_trade.gross_pnl_pct = round(gross_pnl_pct, 4)
-                    open_trade.net_pnl_pct = round(net_pnl_pct, 4)
-                    open_trade.outcome = "WIN" if net_pnl_pct > 0 else "LOSS"
+                    capital += self._close(open_trade, exit_price, dates[i + 1].date(), capital, asset_class)
                     result.trades.append(open_trade)
                     open_trade = None
 
                     logger.debug(
                         "CLOSE %s  gross=%.2f%%  net=%.2f%%  capital=$%.0f",
-                        ticker, gross_pnl_pct, net_pnl_pct, capital,
+                        ticker, result.trades[-1].gross_pnl_pct, result.trades[-1].net_pnl_pct, capital,
                     )
 
             equity_curve.append((dates[i], capital))
@@ -325,16 +329,7 @@ class BacktestEngine:
         # Close any open trade at last available price
         if open_trade is not None:
             exit_price = float(df["Close"].iloc[-1])
-            gross = (
-                (exit_price - open_trade.entry_price) / open_trade.entry_price * 100
-                if open_trade.signal == "BUY"
-                else (open_trade.entry_price - exit_price) / open_trade.entry_price * 100
-            )
-            open_trade.exit_date = dates[-1].date()
-            open_trade.exit_price = exit_price
-            open_trade.gross_pnl_pct = round(gross, 4)
-            open_trade.net_pnl_pct = round(gross - open_trade.cost_pct, 4)
-            open_trade.outcome = "WIN" if open_trade.net_pnl_pct > 0 else "LOSS"
+            capital += self._close(open_trade, exit_price, dates[-1].date(), capital, asset_class)
             result.trades.append(open_trade)
 
         equity_curve.append((dates[-1], capital))
