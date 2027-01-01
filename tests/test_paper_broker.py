@@ -1,0 +1,91 @@
+"""Paper fills: whole shares, fixed slippage, real charges, and the same state after a restart."""
+
+import unittest
+from datetime import date
+from unittest.mock import patch
+
+from src.execution import broker
+from src.execution.broker import PaperTrader
+from tests import test_phase0_safety as phase0
+from tests.test_phase0_safety import make_signal
+
+
+class PaperBrokerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        clock = patch.object(broker, "today_ist", return_value=date(2027, 1, 4))
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def test_same_signal_gives_the_same_fill(self) -> None:
+        receipts = [PaperTrader().execute(make_signal(signal_id="same")) for _ in range(2)]
+        self.assertEqual(receipts[0].fill_price, receipts[1].fill_price)
+        self.assertEqual(receipts[0].charges, receipts[1].charges)
+        self.assertEqual(receipts[0].quantity, 49)  # 5,000 buys 49 shares at 100.03, not 49.98
+
+    def test_slot_too_small_for_one_share_is_rejected(self) -> None:
+        trader = PaperTrader({"initial_capital": 30_000})
+        receipt = trader.execute(make_signal(entry_price=1_400.0, position_size_pct=100 / 30))
+        self.assertEqual(receipt.status, "REJECTED")
+        self.assertEqual(trader.capital, 30_000)
+        self.assertEqual(trader.get_open_positions(), [])
+
+    def test_round_trip_matches_a_hand_calculation(self) -> None:
+        trader = PaperTrader()
+        signal = make_signal(position_size_pct=50.0, slippage_cost_pct=0.0015)
+        # Buy 499 at 100.15 = 49,974.85 and pay 59.3404; sell at 109.835 = 54,807.665 and pay 72.1978.
+        self.assertEqual(trader.execute(signal).quantity, 499)
+        self.assertAlmostEqual(trader.capital, 100_000 - 49_974.85 - 59.34, places=2)
+        receipt = trader.close_position(signal.signal_id, 110.0)
+        self.assertAlmostEqual(receipt.charges["total"], 72.20, places=2)
+        self.assertAlmostEqual(trader.capital, 104_701.28, places=2)
+        self.assertAlmostEqual(trader.get_trade_log()[0]["pnl_amount"], 4_701.28, places=2)
+
+    def test_cash_never_goes_negative(self) -> None:
+        trader = PaperTrader()
+        for _ in range(4):
+            trader.execute(make_signal(position_size_pct=60.0))
+            self.assertGreaterEqual(trader.capital, 0)
+        self.assertEqual(len(trader.get_open_positions()), 2)
+        all_in = PaperTrader()
+        self.assertEqual(all_in.execute(make_signal(position_size_pct=100.0)).status, "FILLED")
+        self.assertGreaterEqual(all_in.capital, 0)
+
+    def test_demat_fee_is_paid_once_per_stock_per_day(self) -> None:
+        trader = PaperTrader()
+        signals = [make_signal(), make_signal(), make_signal(asset="OTHER")]
+        for signal in signals:
+            trader.execute(signal)
+        fees = [trader.close_position(s.signal_id, 101.0).charges["demat_fee"] for s in signals]
+        self.assertEqual(fees, [15.34, 0, 15.34])
+
+
+class RunnerPaperTests(unittest.TestCase):
+    setUp = phase0.RunnerTests.setUp
+    start_runner = phase0.RunnerTests.start_runner
+
+    def test_restart_keeps_shares_and_tracker_uses_the_real_size(self) -> None:
+        first = self.start_runner()
+        signal = make_signal(entry_price=1_400.0, stop_loss=1_300.0, take_profit=1_600.0)
+        self.assertTrue(first._execute_and_track(signal))
+        held = first.executor.get_open_positions()[0]
+        self.assertEqual(held["quantity"], 3)
+        # The fixed demat fee makes this small trade cost more than the model's estimate of 0.1%.
+        self.assertGreater(first.portfolio.open_positions[signal.signal_id].cost_pct, 0.3)
+
+        second = self.start_runner()
+        again = second.executor.get_open_positions()[0]
+        self.assertEqual(again["quantity"], 3)
+        self.assertAlmostEqual(second.executor.capital, first.executor.capital, places=2)
+        self.assertAlmostEqual(
+            second.portfolio.open_positions[signal.signal_id].position_size_pct, 4.20126, places=3
+        )
+
+    def test_unaffordable_order_is_not_tracked(self) -> None:
+        runner = self.start_runner()
+        self.assertFalse(runner._execute_and_track(make_signal(entry_price=9_000.0)))
+        self.assertEqual(runner.portfolio.open_positions, {})
+        self.assertEqual(runner.store.get_open_signals(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

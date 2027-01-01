@@ -328,8 +328,8 @@ class LiveRunner:
             state="PENDING",
             requested_price=signal.entry_price,
             fill_price=float(getattr(receipt, "fill_price", 0.0) or 0.0),
-            requested_qty=float(signal.position_size_pct),
-            filled_qty=float(signal.position_size_pct),
+            requested_qty=float(receipt.quantity),
+            filled_qty=float(receipt.quantity),
             error=str(getattr(receipt, "error", "") or ""),
         )
         record.transition(state if state in {"SUBMITTED", "PARTIAL", "FILLED", "REJECTED", "EXPIRED", "CANCELLED"} else "REJECTED")
@@ -454,6 +454,11 @@ class LiveRunner:
 
         if order_record.state not in {"FILLED", "PARTIAL", "SUBMITTED"}:
             return False
+
+        if receipt.quantity > 0:
+            # Track what was really bought: whole shares, and fees that weigh more on small trades.
+            sig.position_size_pct = receipt.position_size_pct
+            sig.cost_pct = max(sig.cost_pct, receipt.cost_pct)
 
         self.store.save_signal(sig)
         if order_record.state in {"FILLED", "PARTIAL"}:
