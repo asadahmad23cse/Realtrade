@@ -11,6 +11,8 @@
 
 Rules were developed on 2013-2019. The primary rules and the pass mark (beat both benchmarks in 2020-2026 with t above 2 against the broad market) were recorded in `research_log/experiments.jsonl` before 2020-2026 was opened.
 
+**Data permission:** the files were collected with a script, which NSE's [website terms](https://www.nseindia.com/nse-terms-of-use) bar without permission. The raw data was never published. The downloader is now off, and this study should not be extended until NSE gives permission or a licensed source replaces the files.
+
 ## Selection rules, annual return after costs
 
 | Rule | 2013-2019 | 2020-2026 | 2020-2026 vs broad | t |
@@ -60,4 +62,4 @@ Per-stock models were the weakest, though the gap in 2020-2026 is within chance.
 
 Earnings surprises, revenue growth, institutional holdings, news and official sector labels: no free point-in-time history was available. Any weights for those factors are unvalidated. Some dividends are announced without an amount, so returns are slightly understated.
 
-Reproduce: `python research/build_data.py`, `python research/india_selection.py --final`, `python research/model_scope.py --final`
+Reproduce (needs the NSE files already on disk): `python research/build_data.py`, `python research/india_selection.py --final`, `python research/model_scope.py --final`

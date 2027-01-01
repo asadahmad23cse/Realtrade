@@ -4,7 +4,7 @@ GAP 2 — Transaction Cost Model (Almgren-Chriss simplified).
 Every signal is evaluated net of estimated transaction cost.
 If net_alpha < cost, the signal is discarded before execution.
 
-Cost = slippage_pct + market_impact_pct + half_spread
+Cost = slippage_pct + market_impact_pct + half_spread + statutory charges (Indian stocks)
 
 Market Impact (Almgren-Chriss simplified):
     impact = η × σ × √(Q / ADV)
@@ -24,6 +24,8 @@ Usage:
 import logging
 
 import numpy as np
+
+from src.risk.india_charges import average_side_fraction, today_ist
 
 logger = logging.getLogger(__name__)
 
@@ -101,11 +103,15 @@ class CostModel:
         participation = min(q / max(volume_ratio, 0.01), 0.5)
         market_impact = self.eta * sigma_daily * np.sqrt(participation)
 
-        total_cost = slippage + half_spread + market_impact
+        # 4. Statutory charges at current rates, averaged over entry and exit.
+        # The flat demat fee depends on the rupee size, so the paper broker adds it.
+        charges = average_side_fraction(today_ist()) if asset_class == "indian_stock" else 0.0
+
+        total_cost = slippage + half_spread + market_impact + charges
 
         logger.debug(
-            "CostModel [%s]: slippage=%.5f spread=%.5f impact=%.5f → total=%.5f (%.4f%%)",
-            asset_class, slippage, half_spread, market_impact, total_cost, total_cost * 100
+            "CostModel [%s]: slippage=%.5f spread=%.5f impact=%.5f charges=%.5f → total=%.5f (%.4f%%)",
+            asset_class, slippage, half_spread, market_impact, charges, total_cost, total_cost * 100
         )
 
         return round(total_cost * 100, 5)  # return as percent

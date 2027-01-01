@@ -33,6 +33,8 @@ import numpy as np
 import pandas as pd
 import requests
 
+from src.data.nse_history import has_permission, require_permission
+
 logger = logging.getLogger(__name__)
 
 # ── Optional pytrends ────────────────────────────────────────────────
@@ -71,10 +73,11 @@ class AltDataProvider:
         self._session = requests.Session()
         self._session.headers.update(self.NSE_HEADERS)
         # Warm up session cookie
-        try:
-            self._session.get("https://www.nseindia.com", timeout=5)
-        except Exception:
-            pass
+        if has_permission():
+            try:
+                self._session.get("https://www.nseindia.com", timeout=5)
+            except Exception:
+                pass
 
         # History buffers for Z-score normalisation
         self._fii_history: list[float] = []
@@ -98,6 +101,7 @@ class AltDataProvider:
             return cached
 
         try:
+            require_permission()
             resp = self._session.get(self.NSE_FII_URL, timeout=10)
             resp.raise_for_status()
             data = resp.json()
@@ -131,6 +135,7 @@ class AltDataProvider:
             return cached
 
         try:
+            require_permission()
             resp = self._session.get(self.NSE_OI_URL, timeout=15)
             resp.raise_for_status()
             chain = resp.json().get("records", {}).get("data", [])

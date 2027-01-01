@@ -403,9 +403,13 @@ class SignalStore:
         return [dict(r) for r in rows]
 
     def get_open_signals(self) -> list[dict]:
-        """Fetch all signals without a closed outcome."""
+        """Fetch all signals without a closed outcome, with the quantity that was filled."""
         sql = text("""
-            SELECT * FROM signals WHERE outcome IS NULL ORDER BY timestamp DESC
+            SELECT signals.*, (
+                SELECT SUM(filled_qty) FROM orders
+                WHERE orders.signal_id = signals.signal_id AND state IN ('FILLED', 'PARTIAL')
+            ) AS quantity
+            FROM signals WHERE outcome IS NULL ORDER BY timestamp DESC
         """)
         with self.engine.connect() as conn:
             rows = conn.execute(sql).mappings().fetchall()

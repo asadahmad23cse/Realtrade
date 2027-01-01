@@ -20,6 +20,8 @@ from pathlib import Path
 import pandas as pd
 import requests
 
+from src.data.nse_history import require_permission
+
 URL = "https://nsearchives.nseindia.com/archives/equities/bhavcopy/pr/PR{:%d%m%y}.zip"
 CACHE = Path("data/research/nse_actions")
 _NUM = r"(\d+(?:\.\d+)?)"
@@ -82,6 +84,7 @@ def parse_bulletin(raw: bytes) -> pd.DataFrame:
 
 
 def _issue(day: date, session: requests.Session) -> pd.DataFrame | None:
+    require_permission()
     for shift in range(3):  # a holiday: take the next issue instead
         for attempt in range(4):
             try:
@@ -103,6 +106,7 @@ def download_year(year: int, cache: Path = CACHE, workers: int = 6) -> Path:
     target = cache / f"{year}.csv.gz"
     if target.exists():
         return target
+    require_permission()
     cache.mkdir(parents=True, exist_ok=True)
     session = requests.Session()
     session.headers["User-Agent"] = "research-client/1.0"

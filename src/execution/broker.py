@@ -17,7 +17,8 @@ Bracket Order Logic (Zerodha):
         - Trailing SL if ATR > 2% of entry
 
 Paper Trading:
-    - Simulates fill with random slippage in [0, 2×signal.slippage_cost_pct]
+    - Fills whole shares at a fixed slippage, never spending more cash than it has
+    - Deducts Indian statutory charges on entry and exit
     - Tracks positions in memory
     - Computes PnL on close
 
@@ -34,7 +35,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
 
-import numpy as np
+from src.risk.india_charges import Charges, delivery_charges, today_ist
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +73,10 @@ class OrderReceipt:
     slippage_pct: float = 0.0
     broker: str = ""
     error: str = ""
+    quantity: float = 0.0
+    position_size_pct: float = 0.0   # share of equity actually invested
+    cost_pct: float = 0.0            # expected one-way cost at this size, percent
+    charges: dict = field(default_factory=dict)  # rupees, by item
 
     def to_dict(self) -> dict:
         return {
@@ -86,6 +91,10 @@ class OrderReceipt:
             "slippage_pct": self.slippage_pct,
             "broker": self.broker,
             "error": self.error,
+            "quantity": self.quantity,
+            "position_size_pct": self.position_size_pct,
+            "cost_pct": self.cost_pct,
+            "charges": self.charges,
         }
 
 
@@ -121,8 +130,8 @@ class PaperTrader(BrokerBase):
     """
     Simulated broker for paper trading.
 
-    Fills orders instantly with random slippage.
-    Tracks positions in memory.
+    Fills whole shares instantly at the signal's fixed slippage and deducts real
+    charges, so the same signal always gives the same fill. Tracks positions in memory.
     """
 
     def __init__(self, config: dict | None = None):
@@ -131,36 +140,60 @@ class PaperTrader(BrokerBase):
         self.capital = self.initial_capital
         self._positions: dict[str, dict] = {}  # signal_id → position dict
         self._closed: list[dict] = []
+        self._demat_fee_paid: set[tuple] = set()  # (asset, day) already charged
+
+    @staticmethod
+    def _charges(asset_class: str, side: str, value: float, demat_fee: bool = False) -> Charges:
+        if asset_class != "indian_stock":
+            return Charges(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        return delivery_charges(side, value, today_ist(), demat_fee)
 
     def execute(self, signal) -> OrderReceipt:
-        """Fill a signal with simulated slippage."""
-        entry = signal.entry_price
-        slippage_pct = signal.slippage_cost_pct
-        # Random slippage: uniform [0, 2×slippage_pct]
-        actual_slip = np.random.uniform(0, 2 * slippage_pct)
+        """Buy or sell as many whole shares as the position size and the cash allow."""
+        slippage = signal.slippage_cost_pct
+        direction = 1 if signal.signal == "BUY" else -1
+        fill_price = signal.entry_price * (1 + direction * slippage)
+        equity = self.get_equity()
 
-        if signal.signal == "BUY":
-            fill_price = entry * (1 + actual_slip)
-        else:
-            fill_price = entry * (1 - actual_slip)
+        quantity, charges = 0, None
+        if fill_price > 0:
+            quantity = int(max(equity * signal.position_size_pct / 100.0, 0.0) // fill_price)
+        while quantity > 0:
+            charges = self._charges(signal.asset_class, signal.signal, quantity * fill_price)
+            shortfall = quantity * fill_price + charges.total - self.capital
+            if shortfall <= 0:
+                break
+            quantity -= max(int(shortfall // fill_price), 1)
+        if quantity < 1 or charges is None:
+            return OrderReceipt(
+                signal_id=signal.signal_id, asset=signal.asset, side=signal.signal,
+                status="REJECTED", broker="paper",
+                error=f"Not enough money for one share at {fill_price:.2f}",
+            )
 
-        # Record position
+        value = quantity * fill_price
         position = {
             "signal_id": signal.signal_id,
             "asset": signal.asset,
             "asset_class": signal.asset_class,
             "side": signal.signal,
-            "entry_price": entry,
+            "entry_price": signal.entry_price,
             "fill_price": fill_price,
             "stop_loss": signal.stop_loss,
             "take_profit": signal.take_profit,
-            "position_size_pct": signal.position_size_pct,
+            "position_size_pct": round(value / equity * 100, 4),
             "open_time": datetime.utcnow(),
-            "capital_allocated": self.get_equity() * signal.position_size_pct / 100.0,
+            "quantity": quantity,
+            "slippage": slippage,
+            "entry_charges": charges.to_dict(),
+            # Cash tied up, entry charges included: profit is recognised on closing.
+            "capital_allocated": value + charges.total,
         }
         self._positions[signal.signal_id] = position
         self.capital -= position["capital_allocated"]
 
+        exit_side = "SELL" if signal.signal == "BUY" else "BUY"
+        exit_charges = self._charges(signal.asset_class, exit_side, value, demat_fee=exit_side == "SELL")
         receipt = OrderReceipt(
             signal_id=signal.signal_id,
             asset=signal.asset,
@@ -168,12 +201,16 @@ class PaperTrader(BrokerBase):
             order_type="BRACKET",
             status="FILLED",
             fill_price=round(fill_price, 6),
-            slippage_pct=round(actual_slip * 100, 5),
+            slippage_pct=round(slippage * 100, 5),
             broker="paper",
+            quantity=quantity,
+            position_size_pct=position["position_size_pct"],
+            cost_pct=round(slippage * 100 + (charges.total + exit_charges.total) / 2 / value * 100, 4),
+            charges=charges.to_dict(),
         )
         logger.info(
-            "PAPER FILL: %s %s @ %.4f (slip=%.4f%%) | capital remaining: $%.0f",
-            signal.signal, signal.asset, fill_price, actual_slip * 100, self.capital,
+            "PAPER FILL: %s %d %s @ %.4f (charges=%.2f) | capital remaining: %.0f",
+            signal.signal, quantity, signal.asset, fill_price, charges.total, self.capital,
         )
         return receipt
 
@@ -188,27 +225,34 @@ class PaperTrader(BrokerBase):
         if pos is None:
             return OrderReceipt(status="REJECTED", error="No open position found")
 
-        fill_price = pos["fill_price"]
-        if pos["side"] == "BUY":
-            pnl_pct = (current_price - fill_price) / fill_price * 100
-        else:
-            pnl_pct = (fill_price - current_price) / fill_price * 100
+        side = "SELL" if pos["side"] == "BUY" else "BUY"
+        direction = 1 if pos["side"] == "BUY" else -1
+        close_price = current_price * (1 - direction * pos["slippage"])
+        # The demat fee is charged once per stock per day, and only when shares are sold.
+        fee_key = (pos["asset"], today_ist())
+        demat_fee = side == "SELL" and fee_key not in self._demat_fee_paid
+        charges = self._charges(pos["asset_class"], side, pos["quantity"] * close_price, demat_fee)
+        if demat_fee:
+            self._demat_fee_paid.add(fee_key)
 
-        pnl_amount = pos["capital_allocated"] * pnl_pct / 100.0
+        gross = direction * (close_price - pos["fill_price"]) * pos["quantity"]
+        pnl_amount = gross - pos["entry_charges"]["total"] - charges.total
+        pnl_pct = pnl_amount / (pos["fill_price"] * pos["quantity"]) * 100
         self.capital += pos["capital_allocated"] + pnl_amount
 
         closed = {
             **pos,
-            "close_price": current_price,
+            "close_price": close_price,
             "close_time": datetime.utcnow(),
-            "pnl_pct": round(pnl_pct, 4),
+            "exit_charges": charges.to_dict(),
+            "pnl_pct": round(pnl_pct, 4),       # after charges and slippage
             "pnl_amount": round(pnl_amount, 2),
         }
         self._closed.append(closed)
 
         logger.info(
-            "PAPER CLOSE: %s %s @ %.4f → %.4f  PnL=%.2f%% ($%.2f)",
-            pos["side"], pos["asset"], fill_price, current_price, pnl_pct, pnl_amount,
+            "PAPER CLOSE: %s %d %s @ %.4f → %.4f  net PnL=%.2f%% (%.2f)",
+            pos["side"], pos["quantity"], pos["asset"], pos["fill_price"], close_price, pnl_pct, pnl_amount,
         )
         return OrderReceipt(
             signal_id=signal_id,
@@ -216,39 +260,43 @@ class PaperTrader(BrokerBase):
             side="CLOSE",
             order_type="MARKET",
             status="FILLED",
-            fill_price=current_price,
+            fill_price=close_price,
+            slippage_pct=round(pos["slippage"] * 100, 5),
             broker="paper",
+            quantity=pos["quantity"],
+            charges=charges.to_dict(),
         )
 
     def restore(self, open_signals: list[dict], equity: float) -> None:
-        """
-        Rebuild positions from stored signals after a restart.
-
-        Allocation at entry is not stored, so it is re-derived from current
-        realised equity and the stored position size.
-        """
+        """Rebuild positions from stored signals and their filled quantity after a restart."""
         self._positions = {}
         for row in open_signals:
+            fill_price = row.get("execution_price") or row["entry_price"]
+            quantity = int(row["quantity"])
+            value = quantity * fill_price
+            charges = self._charges(row["asset_class"], row["signal"], value)
             self._positions[row["signal_id"]] = {
                 "signal_id": row["signal_id"],
                 "asset": row["asset"],
                 "asset_class": row["asset_class"],
                 "side": row["signal"],
                 "entry_price": row["entry_price"],
-                "fill_price": row.get("execution_price") or row["entry_price"],
+                "fill_price": fill_price,
                 "stop_loss": row["stop_loss"],
                 "take_profit": row["take_profit"],
                 "position_size_pct": row["position_size_pct"],
                 "open_time": datetime.fromisoformat(row["timestamp"]),
-                "capital_allocated": equity * row["position_size_pct"] / 100.0,
+                "quantity": quantity,
+                "slippage": row["slippage_cost_pct"],
+                "entry_charges": charges.to_dict(),
+                "capital_allocated": value + charges.total,
             }
         self.capital = equity - sum(
             p["capital_allocated"] for p in self._positions.values()
         )
 
     def get_equity(self) -> float:
-        """Current equity = cash + mark-to-market open positions."""
-        # For paper trading, we'd need current prices to MTM open positions
+        """Cash plus open positions at cost, entry charges included."""
         return self.capital + sum(p["capital_allocated"] for p in self._positions.values())
 
     def get_trade_log(self) -> list[dict]:
