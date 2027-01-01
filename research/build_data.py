@@ -1,4 +1,9 @@
-"""Download and build every research dataset into data/research (about 15 minutes the first time, nothing afterwards)."""
+"""
+Build every research dataset into data/research.
+
+NSE files are downloaded only with permission (see src/data/nse_history.py); otherwise
+the years already on disk are used.
+"""
 
 import sys
 from datetime import date, timedelta
@@ -10,14 +15,28 @@ sys.path.insert(0, str(ROOT))
 from src.data import crypto_history as crypto, nse_actions, nse_history
 from src.research.india_panel import build
 
-YEARS = range(2012, date.today().year + 1)
+ALL_YEARS = range(2012, date.today().year + 1)
+
+
+def available_years() -> list[int]:
+    if nse_history.has_permission():
+        for year in ALL_YEARS:
+            nse_history.download_year(year)
+            nse_actions.download_year(year)
+            print("NSE", year, "ready", flush=True)
+    years = [
+        year for year in ALL_YEARS
+        if (nse_history.CACHE / f"{year}.csv.gz").exists() and (nse_actions.CACHE / f"{year}.csv.gz").exists()
+    ]
+    if not years:
+        nse_history.require_permission()
+    return years
+
 
 if __name__ == "__main__":
-    for year in YEARS:
-        nse_history.download_year(year)
-        nse_actions.download_year(year)
-        print("NSE", year, "ready", flush=True)
-    panel = build(nse_history.load(YEARS), nse_actions.load(YEARS), keep_top=300)
+    years = available_years()
+    print(f"NSE years used: {years[0]} to {years[-1]}", flush=True)
+    panel = build(nse_history.load(years), nse_actions.load(years), keep_top=300)
     import pandas as pd
     pd.to_pickle(panel, ROOT / "data/research/india_panel.pkl")
     for interval, start in (("5m", "2020-12-01"), ("15m", "2020-06-01"), ("1h", "2019-06-01"), ("4h", "2019-06-01"), ("1d", "2018-06-01")):

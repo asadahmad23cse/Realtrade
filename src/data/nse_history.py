@@ -5,12 +5,16 @@ Every file lists each security that traded that day, so companies that were
 later delisted, merged or went bust stay in the history. Prices arrive raw;
 `adjust_for_actions` removes splits and bonuses using NSE's stated corporate actions.
 
+Downloads are off: NSE's terms (https://www.nseindia.com/nse-terms-of-use) bar automated
+collection without permission. Files already on disk can still be read.
+
 Failures raise. Missing data is never replaced with a neutral value.
 """
 
 from __future__ import annotations
 
 import io
+import os
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -30,6 +34,25 @@ CACHE = Path("data/research/nse")
 
 # Price multipliers of common Indian splits and bonuses, used only when NSE states an action without its ratio.
 STANDARD_RATIOS = np.array(sorted({1/2, 1/3, 1/4, 1/5, 1/6, 1/8, 1/10, 1/20, 2/3, 2/5, 3/4, 4/5}))
+
+
+PERMISSION_VARIABLE = "NSE_PERMISSION_REFERENCE"
+
+
+class NsePermissionError(RuntimeError):
+    """Raised before any request when no permission from NSE is on record."""
+
+
+def has_permission() -> bool:
+    return bool(os.environ.get(PERMISSION_VARIABLE, "").strip())
+
+
+def require_permission() -> None:
+    if not has_permission():
+        raise NsePermissionError(
+            "NSE's terms bar automated downloads without permission. With written permission, "
+            f"set {PERMISSION_VARIABLE} to its reference (letter or licence number)."
+        )
 
 
 def file_url(day: date) -> str:
@@ -61,6 +84,7 @@ def parse_bhavcopy(raw: bytes, day: date) -> pd.DataFrame:
 
 def fetch_day(day: date, session: requests.Session) -> pd.DataFrame | None:
     """Return the day's file, or None when NSE published none (a holiday)."""
+    require_permission()
     for attempt in range(4):
         try:
             resp = session.get(file_url(day), timeout=20)
@@ -77,10 +101,11 @@ def fetch_day(day: date, session: requests.Session) -> pd.DataFrame | None:
 
 def download_year(year: int, cache: Path = CACHE, workers: int = 5, today: date | None = None) -> Path:
     """Download one calendar year into a single compressed file (skipped if already there)."""
-    cache.mkdir(parents=True, exist_ok=True)
     target = cache / f"{year}.csv.gz"
     if target.exists():
         return target
+    require_permission()
+    cache.mkdir(parents=True, exist_ok=True)
     today = today or date.today()
     days = [date(year, 1, 1) + timedelta(days=i) for i in range(366)]
     # Weekends are kept: NSE holds occasional special sessions.
