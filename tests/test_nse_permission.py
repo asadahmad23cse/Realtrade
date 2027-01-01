@@ -8,7 +8,13 @@ from datetime import date
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pandas as pd
+import requests
+
 from research import build_data
+from src.api.alt_data import AltDataProvider
+from src.api.connectors import MarketDataConnector
+from src.api.data_quality import SecondaryPriceValidator
 from src.data import nse_actions, nse_history
 from src.data.nse_history import PERMISSION_VARIABLE, NsePermissionError
 
@@ -39,6 +45,24 @@ class NsePermissionTests(unittest.TestCase):
                 ):
                     self.assertRaises(NsePermissionError, call)
         session.get.assert_not_called()
+
+    def test_the_app_sends_nothing_to_nse(self) -> None:
+        bars = pd.DataFrame({"Close": [101.0]}, index=pd.DatetimeIndex(["2026-01-05"]))
+        with patch.object(requests.Session, "get") as get:
+            connector = MarketDataConnector()
+            with patch.object(connector, "get_intraday", return_value=bars):
+                self.assertEqual(connector.get_nse_live("TEST", "TEST.NS"), 101.0)  # Yahoo instead
+            self.assertIsNone(connector.nse.get_index_data())
+            alt = AltDataProvider()
+            self.assertEqual(alt.get_fii_dii()["source"], "fallback")
+            alt.get_pcr()
+            check = SecondaryPriceValidator().validate_daily_close({"symbol": "TEST"}, "indian_stock", bars)
+            self.assertFalse(check.available)
+            get.assert_not_called()
+
+            os.environ[PERMISSION_VARIABLE] = "letter-123"
+            MarketDataConnector()
+            get.assert_called_once()
 
     def test_recorded_permission_allows_a_request(self) -> None:
         os.environ[PERMISSION_VARIABLE] = "letter-123"

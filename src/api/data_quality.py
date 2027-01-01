@@ -21,6 +21,8 @@ import numpy as np
 import pandas as pd
 import requests
 
+from src.data.nse_history import require_permission
+
 logger = logging.getLogger(__name__)
 
 OHLCV_COLUMNS = ["Open", "High", "Low", "Close", "Volume"]
@@ -245,6 +247,7 @@ class SecondaryPriceValidator:
     ) -> PriceValidationResult:
         symbol = asset_info.get("symbol", "")
         try:
+            require_permission()
             dt = target_dt.to_pydatetime()
             url = (
                 "https://archives.nseindia.com/content/historical/EQUITIES/"

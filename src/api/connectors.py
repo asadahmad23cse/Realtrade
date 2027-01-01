@@ -23,6 +23,7 @@ import yfinance as yf
 from dotenv import load_dotenv
 
 from src.api.rate_limiter import AVRateLimiter, TTLCache
+from src.data.nse_history import has_permission
 
 load_dotenv()
 logger = logging.getLogger(__name__)
@@ -45,6 +46,7 @@ class NSEScraper:
     """
     Scrapes NSE India public endpoints.
     Session is refreshed automatically on 401 / 403.
+    Sends nothing unless NSE's permission is on record (see src/data/nse_history.py).
     """
 
     BASE = "https://www.nseindia.com"
@@ -64,6 +66,8 @@ class NSEScraper:
         self._init_session()
 
     def _init_session(self) -> None:
+        if not has_permission():
+            return
         try:
             self._session.get(self.BASE, timeout=10)
         except Exception as exc:
@@ -79,6 +83,8 @@ class NSEScraper:
         Return {'price': float, 'change': float, 'pChange': float} or None.
         Auto-refreshes session on 401/403, retries once.
         """
+        if not has_permission():
+            return None
         url = f"{self.BASE}/api/quote-equity?symbol={symbol}"
         for attempt in range(2):
             try:
@@ -102,6 +108,8 @@ class NSEScraper:
         return None
 
     def get_index_data(self) -> dict | None:
+        if not has_permission():
+            return None
         url = f"{self.BASE}/api/allIndices"
         try:
             r = self._session.get(url, timeout=8)
@@ -193,7 +201,7 @@ class MarketDataConnector:
     def get_nse_live(self, symbol: str, yf_ticker: str) -> float | None:
         """
         Get latest price for an NSE stock.
-        Fallback chain: NSE Scraper → yfinance → stale cache → None
+        Fallback chain: NSE Scraper (only with permission) → yfinance → stale cache → None
         """
         # 1. NSE Scraper
         quote = self.nse.get_live_quote(symbol)
@@ -201,7 +209,8 @@ class MarketDataConnector:
             return float(quote["price"])
 
         # 2. yfinance (last 1-day 5-min bar)
-        logger.warning("NSE scraper failed for %s — trying yfinance", symbol)
+        if has_permission():
+            logger.warning("NSE scraper failed for %s — trying yfinance", symbol)
         df = self.get_intraday(yf_ticker, interval="5m", period="1d")
         if not df.empty:
             return float(df["Close"].iloc[-1])

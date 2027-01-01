@@ -172,7 +172,7 @@ Create a `.env` file in the project root:
 
 ```env
 ALPHA_VANTAGE_KEY=your_key         # required for Forex EOD
-NSE_COOKIE=                        # optional, NSE live scraper
+NSE_PERMISSION_REFERENCE=          # NSE requests stay off until you record NSE's written permission here
 ZERODHA_API_KEY=                   # optional, live Zerodha execution
 ZERODHA_ACCESS_TOKEN=              # optional, live Zerodha execution
 ```
