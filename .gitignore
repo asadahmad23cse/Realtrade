@@ -7,3 +7,6 @@ data/*.db
 
 # Downloaded market history and experiment outputs (rebuildable, never commit)
 data/research/
+
+# Paper experiment: journal and private market data
+data/experiment/
