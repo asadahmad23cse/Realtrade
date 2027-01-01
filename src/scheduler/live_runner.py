@@ -30,7 +30,7 @@ from src.features.engineer import FeatureEngineer
 from src.features.hurst import compute_hurst
 from src.alpha.factor_model import AlphaFactorModel
 from src.alpha.regime import RegimeDetector
-from src.execution.broker import create_executor
+from src.execution.broker import PaperTrader, create_executor
 from src.execution.reconciliation import FillReconciler, ImpactCalibrator
 from src.execution.state_machine import OrderStateRecord
 from src.models.ensemble_model import EnsembleModel
@@ -92,6 +92,13 @@ def _is_market_open(asset_class: str) -> bool:
 
     # Forex: open weekdays 24h (already handled weekends above)
     return True
+
+
+def _is_fresh(last_bar, max_age_min: float) -> bool:
+    """True if the newest bar is recent (holidays and feed outages are not)."""
+    stamp = pd.Timestamp(last_bar)
+    stamp = stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
+    return pd.Timestamp.now(tz="UTC") - stamp <= pd.Timedelta(minutes=max_age_min)
 
 
 def _parse_hhmm(value: str) -> time:
@@ -194,6 +201,7 @@ class LiveRunner:
         # Price history for correlation filter {asset: pd.Series of daily closes}
         self._price_history: dict[str, pd.Series] = {}
         self._impact_observations: list[dict] = []
+        self._restore_state()
         self._intraday_cycles = 0
 
         self._regime_trained = False
@@ -208,6 +216,32 @@ class LiveRunner:
     # ------------------------------------------------------------------
     # Scheduler setup
     # ------------------------------------------------------------------
+
+    def _restore_state(self) -> None:
+        """Reload open positions and equity from the database after a restart."""
+        open_signals = self.store.get_open_signals()
+        closed_signals = self.store.get_closed_signals()
+        self.portfolio.restore(
+            open_signals, closed_signals, self.store.get_day_end_pnl_pct()
+        )
+        if isinstance(self.executor, PaperTrader):
+            self.executor.restore(open_signals, self.portfolio.equity)
+        logger.info(
+            "Restored %d open and %d closed trades", len(open_signals), len(closed_signals)
+        )
+
+    def _apply_price_updates(self, price_map: dict[str, float]) -> None:
+        """Mark positions to market and close stop/target hits everywhere."""
+        for evt in self.portfolio.update_prices(price_map):
+            receipt = self.executor.close_position(evt["signal_id"], evt["close_price"])
+            if receipt.status != "FILLED":
+                self._log_health(
+                    "execution",
+                    "CRITICAL",
+                    f"Broker did not close {evt['signal_id']}: {receipt.status} {receipt.error}",
+                    evt,
+                )
+            self.store.close_signal(**evt)
 
     def set_broadcast(self, fn) -> None:
         """Inject a WebSocket broadcast function from the dashboard."""
@@ -298,7 +332,7 @@ class LiveRunner:
             filled_qty=float(signal.position_size_pct),
             error=str(getattr(receipt, "error", "") or ""),
         )
-        record.transition(state if state in {"SUBMITTED", "PARTIAL", "FILLED", "REJECTED", "EXPIRED", "CANCELLED"} else "SUBMITTED")
+        record.transition(state if state in {"SUBMITTED", "PARTIAL", "FILLED", "REJECTED", "EXPIRED", "CANCELLED"} else "REJECTED")
         self.store.save_order(
             {
                 "order_id": record.order_id,
@@ -630,6 +664,9 @@ class LiveRunner:
                 )
                 if df.empty or len(df) < 30:
                     continue
+                if not _is_fresh(df.index[-1], self.cfg["data"].get("intraday_max_age_min", 30)):
+                    logger.warning("Skipping %s: newest bar is %s", symbol, df.index[-1])
+                    continue
 
                 df, dq_report = self.data_anomaly_detector.inspect_and_clean(
                     df, symbol, asset_class, "intraday"
@@ -734,9 +771,7 @@ class LiveRunner:
                 logger.error("Intraday cycle error for %s: %s", symbol, exc, exc_info=True)
 
         # Update open positions with latest prices
-        close_events = self.portfolio.update_prices(price_map)
-        for evt in close_events:
-            self.store.close_signal(**evt)
+        self._apply_price_updates(price_map)
 
         # Snapshot
         snap = self.portfolio.get_snapshot_dict()
@@ -812,7 +847,13 @@ class LiveRunner:
                 if df.empty:
                     continue
 
-                audit = self.lookahead_auditor.audit(dq_df, df)
+                audit = self.lookahead_auditor.audit(
+                    dq_df,
+                    df,
+                    compute_features=lambda raw: self.engineer.compute_all_features(
+                        raw, timeframe="daily", benchmark=benchmark_returns
+                    ),
+                )
                 if not audit.passed:
                     self._log_health(
                         "lookahead_audit",

@@ -254,7 +254,8 @@ market_hours:
 
 data:
   intraday_interval: "5m"
-  intraday_lookback: "1d"
+  intraday_lookback: "5d"    # one session is too short for the 90-bar features
+  intraday_max_age_min: 30   # skip an asset if its newest bar is older than this
   daily_lookback: "2y"
   hurst_window: 60
   hmm_train_window: 252

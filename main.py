@@ -67,6 +67,9 @@ def run_dashboard(config_path: str) -> None:
     portfolio = PortfolioTracker(
         initial_capital=float(cfg["portfolio"]["initial_capital"])
     )
+    portfolio.restore(
+        store.get_open_signals(), store.get_closed_signals(), store.get_day_end_pnl_pct()
+    )
     init_dashboard(store, portfolio, cfg)
 
     host = cfg["dashboard"]["host"]

@@ -4,8 +4,10 @@ Lookahead-bias audit helpers.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
+import numpy as np
 import pandas as pd
 
 
@@ -37,7 +39,16 @@ class LookaheadAuditResult:
 
 
 class LookaheadBiasAuditor:
-    def audit(self, raw_df: pd.DataFrame, feature_df: pd.DataFrame) -> LookaheadAuditResult:
+    def audit(
+        self,
+        raw_df: pd.DataFrame,
+        feature_df: pd.DataFrame,
+        compute_features: Callable[[pd.DataFrame], pd.DataFrame] | None = None,
+    ) -> LookaheadAuditResult:
+        """
+        Pass compute_features to also run the real leak test: recompute features
+        without the latest bars and require every past value to be unchanged.
+        """
         issues: list[str] = []
         if raw_df.empty or feature_df.empty:
             return LookaheadAuditResult(passed=False, issues=["empty_input"])
@@ -61,4 +72,27 @@ class LookaheadBiasAuditor:
             if not overlap.empty and (overlap["Ichimoku_Chikou"] == overlap["Close"]).all():
                 issues.append("Ichimoku_Chikou appears contemporaneous; verify lagging logic")
 
+        if compute_features is not None:
+            issues.extend(self._future_dependence(raw_df, feature_df, compute_features))
+
         return LookaheadAuditResult(passed=not issues, issues=issues)
+
+    @staticmethod
+    def _future_dependence(
+        raw_df: pd.DataFrame,
+        feature_df: pd.DataFrame,
+        compute_features: Callable[[pd.DataFrame], pd.DataFrame],
+        holdout_bars: int = 20,
+        compare_bars: int = 60,
+    ) -> list[str]:
+        past = compute_features(raw_df.iloc[:-holdout_bars])
+        shared = past.index.intersection(feature_df.index)[-compare_bars:]
+        if shared.empty:
+            return ["future_dependence: not enough history to test"]
+        issues = []
+        for col in past.select_dtypes("number").columns.intersection(feature_df.columns):
+            before = past.loc[shared, col].to_numpy(dtype=float)
+            after = feature_df.loc[shared, col].to_numpy(dtype=float)
+            if not np.allclose(before, after, rtol=1e-6, atol=1e-9, equal_nan=True):
+                issues.append(f"{col}: past values change when future bars are added")
+        return issues

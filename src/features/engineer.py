@@ -383,12 +383,16 @@ class FeatureEngineer:
         return series
 
     def add_stationary_features(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Add stationary versions of key price-derived features."""
+        """
+        Add first-differenced versions of key price-derived features.
+
+        Always differenced: choosing per series with a full-sample ADF test
+        would let future bars decide how past values are computed.
+        """
         df = df.copy()
         for col in ["Close", "Volume", "OBV_Slope"]:
             if col in df.columns:
-                stationary = self.make_stationary(df[col])
-                df[f"{col}_Stationary"] = stationary.reindex(df.index)
+                df[f"{col}_Stationary"] = df[col].diff()
         return df
 
     # ------------------------------------------------------------------

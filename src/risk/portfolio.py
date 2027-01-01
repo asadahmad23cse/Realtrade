@@ -43,6 +43,7 @@ class Position:
     slippage_cost_pct: float
     opened_at: datetime = field(default_factory=datetime.utcnow)
     current_price: float = 0.0
+    cost_pct: float = 0.0    # estimated one-way cost in percent (slippage included)
 
     @property
     def gross_pnl_pct(self) -> float:
@@ -55,8 +56,9 @@ class Position:
 
     @property
     def net_pnl_pct(self) -> float:
-        """PnL after transaction costs (entry + exit slippage)."""
-        return self.gross_pnl_pct - (2 * self.slippage_cost_pct * 100)
+        """PnL after round-trip transaction costs."""
+        one_way_pct = max(self.cost_pct, self.slippage_cost_pct * 100)
+        return self.gross_pnl_pct - 2 * one_way_pct
 
     @property
     def weighted_gross_pnl_pct(self) -> float:
@@ -115,10 +117,53 @@ class PortfolioTracker:
             position_size_pct=signal.position_size_pct,
             slippage_cost_pct=signal.slippage_cost_pct,
             current_price=signal.entry_price,
+            cost_pct=float(getattr(signal, "cost_pct", 0.0) or 0.0),
         )
         self.open_positions[signal.signal_id] = pos
         self._append_equity_snapshot()
         logger.info("Position opened: %s %s @ %.4f", signal.signal, signal.asset, signal.entry_price)
+
+    def restore(
+        self,
+        open_signals: list[dict],
+        closed_signals: list[dict],
+        day_end_pnl_pct: list[float] | None = None,
+    ) -> None:
+        """
+        Rebuild state from stored signals after a restart.
+
+        day_end_pnl_pct: total PnL % at the end of each earlier day, oldest
+        first. Keeps the daily drawdown breaker and VaR working across restarts.
+        """
+        self.open_positions = {}
+        self._closed_pnl_history = []
+        self.equity = self.initial_capital
+        for row in closed_signals:
+            self._record_closed(row["pnl_pct"])
+            self._update_equity(row["pnl_pct"] * row["position_size_pct"] / 100)
+        for row in open_signals:
+            self.open_positions[row["signal_id"]] = Position(
+                signal_id=row["signal_id"],
+                asset=row["asset"],
+                asset_class=row["asset_class"],
+                signal=row["signal"],
+                entry_price=row["entry_price"],
+                stop_loss=row["stop_loss"],
+                take_profit=row["take_profit"],
+                position_size_pct=row["position_size_pct"],
+                slippage_cost_pct=row["slippage_cost_pct"],
+                opened_at=datetime.fromisoformat(row["timestamp"]),
+                current_price=row["entry_price"],  # refreshed on the next price update
+                cost_pct=row.get("cost_pct") or 0.0,
+            )
+        day_ends = [
+            self.initial_capital * (1 + pnl / 100) for pnl in day_end_pnl_pct or []
+        ]
+        curve = [self.initial_capital, *day_ends]
+        self.daily_returns = [b / a - 1 for a, b in zip(curve, curve[1:])]
+        self.equity_curve = curve
+        self._today_start_equity = curve[-1]
+        self._last_reset_date = date.today()
 
     def update_prices(self, price_map: dict[str, float]) -> list[dict]:
         """
