@@ -1,9 +1,9 @@
 import { h, api, prefs, save, icon, tag, day, moment, closeLayer, openLayer, menu, empty, layer } from './core.js';
-import { overviewPage, marketPage, scannerPage, companyPage, openShare, go, shares } from './pages-market.js';
+import { overviewPage, marketPage, quantPage, scannerPage, companyPage, openShare, go, shares } from './pages-market.js';
 import { portfolioPage, riskPage, experimentPage, researchPage, journalPage, systemPage, settingsPage } from './pages-work.js';
 import { claudePage } from './claude.js';
 
-const PAGES = [['Workspace'], ['overview', 'Overview', overviewPage], ['market', 'Market', marketPage], ['scanner', 'Scanner', scannerPage], ['Intelligence'], ['company', 'Company', companyPage], ['claude', 'Claude', claudePage], ['Paper trading'], ['portfolio', 'Paper account', portfolioPage], ['risk', 'Risk', riskPage], ['Research'], ['experiment', 'Results experiment', experimentPage], ['lab', 'Research lab', researchPage], ['journal', 'Journal', journalPage], ['System'], ['system', 'Data and health', systemPage], ['settings', 'Settings', settingsPage]];
+const PAGES = [['Workspace'], ['overview', 'Overview', overviewPage], ['market', 'Market', marketPage], ['quant', 'Quant terminal', quantPage], ['scanner', 'Scanner', scannerPage], ['Intelligence'], ['company', 'Company', companyPage], ['claude', 'Claude', claudePage], ['Paper trading'], ['portfolio', 'Paper account', portfolioPage], ['risk', 'Risk', riskPage], ['Research'], ['experiment', 'Results experiment', experimentPage], ['lab', 'Research lab', researchPage], ['journal', 'Journal', journalPage], ['System'], ['system', 'Data and health', systemPage], ['settings', 'Settings', settingsPage]];
 const real = PAGES.filter((p) => p.length > 1), $ = (id) => document.getElementById(id);
 let leave = null, status = null;
 

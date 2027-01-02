@@ -16,7 +16,7 @@ export function h(tag, props, ...children) {
 
 const PATHS = {
   overview: 'M3 3h7v8H3zM14 3h7v5h-7zM14 12h7v9h-7zM3 15h7v6H3z', market: 'M6 4v3M6 15v5M4 7h4v8H4zM13 3v5M13 17v4M11 8h4v9h-4zM20 6v2M20 13v4M18 8h4v5h-4z',
-  scanner: 'M3 5h18M6 12h12M10 19h4', company: 'M4 21V5l8-2v18M12 9l8 2v10M2 21h20M7.5 8v0M7.5 12v0M7.5 16v0M16 14.5v0M16 18v0', claude: 'M12 3v18M4.2 7.5l15.6 9M4.2 16.5l15.6-9',
+  quant: 'M18 5H6l7 7-7 7h12', scanner: 'M3 5h18M6 12h12M10 19h4', company: 'M4 21V5l8-2v18M12 9l8 2v10M2 21h20M7.5 8v0M7.5 12v0M7.5 16v0M16 14.5v0M16 18v0', claude: 'M12 3v18M4.2 7.5l15.6 9M4.2 16.5l15.6-9',
   portfolio: 'M3 8h18v12H3zM8 8V5h8v3M3 13h18', risk: 'M12 3l8 3v6c0 4.5-3.2 7.6-8 9-4.8-1.4-8-4.5-8-9V6z', experiment: 'M9 3h6M10 3v6l-5.5 9.5A1.7 1.7 0 0 0 6 21h12a1.7 1.7 0 0 0 1.5-2.5L14 9V3M7.5 15h9',
   lab: 'M4 20V10M10 20V4M16 20v-7M21 20H3', journal: 'M5 3h12a2 2 0 0 1 2 2v16H7a2 2 0 0 1-2-2zM5 18h14M9 8h6M9 12h6', system: 'M4 5h16v5H4zM4 14h16v5H4zM8 7.5v0M8 16.5v0',
   settings: 'M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4', search: 'M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13zM20 20l-4.7-4.7', bell: 'M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15zM10 21h4',
@@ -51,6 +51,7 @@ export async function api(name, params = {}, { fresh = 20000 } = {}) {
 
 // ---- preferences, kept only in this browser ----
 const DEFAULTS = { density: 'comfortable', nav: 'open', start: 'overview', symbol: 'RELIANCE', frame: '1D', kind: 'candles', averages: [50, 200], compare: false, marks: true,
+  quant: { bands: true, vwap: true, signals: true, levels: false, lower: 'rsi' }, quantTab: 'indicators', quantPanels: { left: true, side: true, foot: true }, quantSizes: {},
   panels: { left: true, side: true, foot: true }, sizes: {}, watch: ['RELIANCE', 'HDFCBANK', 'TCS', 'INFY', 'ICICIBANK'], columns: null, views: {}, notes: {}, ticks: {}, capital: 100000 };
 let saved = {};
 try { saved = JSON.parse(localStorage.getItem('tradevex') || '{}'); } catch { /* start clean */ }
@@ -59,7 +60,7 @@ export function save(change) {
   Object.assign(prefs, change);
   try { localStorage.setItem('tradevex', JSON.stringify(prefs)); } catch { toast("This browser isn't saving your settings"); }
 }
-export function resetLayout() { save({ panels: DEFAULTS.panels, sizes: {}, columns: null, nav: 'open', density: 'comfortable' }); }
+export function resetLayout() { save({ panels: DEFAULTS.panels, sizes: {}, quantPanels: DEFAULTS.quantPanels, quantSizes: {}, quant: DEFAULTS.quant, columns: null, nav: 'open', density: 'comfortable' }); }
 export function toggleWatch(symbol) {
   const on = !prefs.watch.includes(symbol);
   save({ watch: on ? [...prefs.watch, symbol] : prefs.watch.filter((s) => s !== symbol) });

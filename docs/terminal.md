@@ -16,10 +16,29 @@ Port 8000 can serve only one app. If another one (such as Alpha-Forge) already r
 | Blank chart | Yahoo often sends the newest day without a close. That one missing number made the whole answer fail (HTTP 500), and the page said nothing | Unfinished bars are dropped. A failure shows its reason and a button |
 | Signal "offline" | `/api/btc/signal` didn't answer within 25 seconds | The terminal doesn't use it |
 | Terminals disagree | Bitcoin came from Binance, shares from Yahoo, and each app keeps its own paper account | One service, and every price shows its source and day |
-| "HOLD, 50% confidence" | The old signal address invents this when data is missing | No signal or confidence is shown, because no rule passed testing |
+| "HOLD, 50% confidence" | The old signal address invents this when data is missing | The quant terminal shows the model's real signal, or none. In place of a confidence figure it shows what followed the same signal before |
 | Dead symbols | Zomato, Tata Motors, McDowell's and LTIMindtree changed symbol or stopped trading under it | Symbols come from the newest NSE file |
 
 The old pages are kept at `/classic`.
+
+## Quant terminal
+
+Open it from the menu, or from the button on any share (`#/quant/RELIANCE`).
+
+| Part | What it shows |
+|---|---|
+| Signal | BUY, SELL or HOLD from the project's factor model, its score, five factors with their weights, and what followed earlier signals in this share |
+| Chart | Averages, Bollinger bands, VWAP on intraday bars, signal changes, stop and target, with RSI, MACD or the model's score below |
+| Indicators | 22 readings for the bar length on the chart, plus five volatility measures |
+| Volume and levels | Volume by price, earlier turning points, pivot points |
+| Statistics | Return, risk, beta, trend tests (variance ratio, Hurst), a range of prices ahead, and market states from a hidden Markov model |
+| Backtest | Four rules against holding the share, after charges and slippage, with every trade |
+
+Each day's signal uses only prices up to that close, and trades start at the next open. Tests check that later prices never change an earlier signal.
+
+**The signal failed.** `research/console_signal.py` compared it across 683 traded shares, from February 2025 to December 2026. Shares marked BUY did 0.06% worse than the group over the next week, and a round trip costs 0.52%. The result is in `research_log/console_signal.json` and counted as trial 110. Charges use today's rates for all years.
+
+Left out from the old terminal: news and F&O, because no permitted source is connected (Yahoo's news request failed when tried), and "smart money", because daily files don't show who traded.
 
 ## Where each number comes from
 
@@ -42,7 +61,7 @@ Freshness is worked out from the newest price's own date, never from the connect
 
 ## Choices that differ from the request
 
-- **No buy, sell or confidence figures.** 109 trials failed, so any such number would be false.
+- **No confidence figure, and no order buttons.** The signal is shown with its failed market test beside it.
 - **No sector exposure or sector filter for shares.** There is no licensed list of sectors. Yahoo's sector indices are shown instead.
 - **No calendar of results dates.** It needs an allowed source.
 - **Own chart instead of a library.** It has candles, line, volume, averages, zoom and a Nifty 500 comparison, but no drawing tools.
@@ -54,4 +73,4 @@ Rupee cash balance and settlement, manual paper orders, stored partial fills, da
 
 ## Code
 
-`src/dashboard/terminal/` holds `clock.py` (hours, freshness), `nse.py`, `yahoo.py`, `service.py` (what each page shows) and `routes.py`. The pages are in `src/dashboard/static/terminal/`, with no build step. Tests: `python -m unittest tests.test_terminal`.
+`src/dashboard/terminal/` holds `clock.py` (hours, freshness), `nse.py`, `yahoo.py`, `quant.py` (the quant terminal's calculations), `service.py` (what each page shows) and `routes.py`. The pages are in `src/dashboard/static/terminal/`, with no build step. Tests: `python -m unittest tests.test_terminal tests.test_quant`.

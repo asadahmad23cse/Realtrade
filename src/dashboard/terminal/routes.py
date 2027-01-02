@@ -9,6 +9,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import HTMLResponse
 
+from src.dashboard.terminal import quant
 from src.dashboard.terminal.nse import NoData
 from src.dashboard.terminal.service import Terminal
 
@@ -31,6 +32,7 @@ def warm() -> None:
         except Exception as error:
             logger.warning("NSE daily files: %s", error)
     threading.Thread(target=work, daemon=True).start()
+    threading.Thread(target=quant.ready, daemon=True).start()
 
 
 def page() -> HTMLResponse:
@@ -69,6 +71,21 @@ def scanner():
 @router.get("/api/terminal/candles")
 def candles(symbol: str = SYMBOL, frame: str = Query("1D", pattern="^(5m|15m|1h|1D|1W)$")):
     return _answer(terminal.candles, symbol, frame)
+
+
+@router.get("/api/terminal/quant")
+def quant_study(symbol: str = SYMBOL):
+    return _answer(terminal.quant, symbol)
+
+
+@router.get("/api/terminal/indicators")
+def indicators(symbol: str = SYMBOL, frame: str = Query("1D", pattern="^(5m|15m|1h|1D|1W)$")):
+    return _answer(terminal.indicators, symbol, frame)
+
+
+@router.get("/api/terminal/signals")
+def signals(symbols: str = Query(pattern=r"^[A-Z0-9&,-]{1,420}$")):
+    return _answer(terminal.signals, symbols.split(",")[:20])
 
 
 @router.get("/api/terminal/benchmark")

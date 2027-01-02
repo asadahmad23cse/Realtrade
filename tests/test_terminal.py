@@ -172,20 +172,20 @@ class AddressTests(TerminalCase):
 
     def test_every_address_only_reads(self) -> None:
         mine = [r for r in routes.router.routes if r.path.startswith("/api/terminal/")]
-        self.assertEqual(len(mine), 16)
+        self.assertEqual(len(mine), 19)
         for route in mine:
             self.assertEqual(route.methods, {"GET"}, route.path)
             self.assertEqual(self.client.post(route.path).status_code, 405)
 
     def test_answers_are_valid_json(self) -> None:
         for name in ("status", "indices", "overview", "scanner", "candles?symbol=AAA&frame=1W", "company?symbol=CCC", "portfolio", "risk", "experiment",
-                     "research", "journal", "assistant", "system", "plan?symbol=AAA&capital=1000&entry=100&stop=90&risk_pct=1"):
+                     "research", "journal", "assistant", "system", "plan?symbol=AAA&capital=1000&entry=100&stop=90&risk_pct=1", "indicators?symbol=BBB&frame=1D", "signals?symbols=AAA,BBB,ZZZ"):
             answer = self.client.get(f"/api/terminal/{name}")
             self.assertEqual(answer.status_code, 200, name)
             json.loads(answer.text, parse_constant=lambda text: self.fail(f"{name}: {text}"))
 
     def test_bad_requests_are_explained(self) -> None:
-        for name, code in (("candles?symbol=ZZZ", 404), ("candles?symbol=../x", 422), ("candles?symbol=AAA&frame=1m", 422),
+        for name, code in (("candles?symbol=ZZZ", 404), ("candles?symbol=../x", 422), ("candles?symbol=AAA&frame=1m", 422), ("quant?symbol=ZZZ", 404), ("quant?symbol=CCC", 422), ("indicators?symbol=CCC&frame=1W", 422),
                            ("plan?symbol=AAA&capital=nan&entry=1&stop=1&risk_pct=1", 422)):
             self.assertEqual(self.client.get(f"/api/terminal/{name}").status_code, code, name)
 

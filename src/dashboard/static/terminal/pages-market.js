@@ -1,6 +1,7 @@
 import { h, api, fill, put, prefs, save, star, icon, panel, table, change, percent, price, whole, crore, lakh, times, rupees, day, moment, tag, fresh, empty, bones, note, facts, pairs, segments, tabs, drawer, menu, toast, keepFile, tone, NONE } from './core.js';
 import { PriceChart, lineChart, spark } from './chart.js';
 import { askClaude } from './claude.js';
+import { QUANT_TABS, signalConsole, indicatorsTab, quantTab, levelLines } from './quant.js';
 
 export const go = (path) => { location.hash = `#/${path}`; };
 export const openShare = (symbol) => { save({ symbol }); go(`market/${encodeURIComponent(symbol)}`); };
@@ -38,12 +39,15 @@ export function overviewPage(page) {
 }
 
 // ---- market terminal ----
-export function marketPage(page, symbol = prefs.symbol) {
-  const on = { ...prefs.panels }, work = h('div', { class: 'work' }); let now = symbol, list = prefs.list || 'watch', query = '', lower = 'actions', details = null, ask = 0, rows = [];
-  const layout = () => { for (const n of ['left', 'side', 'foot']) { work.classList.toggle(`no-${n}`, !on[n]); if (prefs.sizes[n] && on[n]) work.style.setProperty(`--${n}`, `${prefs.sizes[n]}px`); else work.style.removeProperty(`--${n}`); } };
+/** The market page and the quant terminal share one workspace. The quant terminal swaps in its own side panel, tabs and chart tools. */
+export const quantPage = (page, symbol) => marketPage(page, symbol, true);
+export function marketPage(page, symbol = prefs.symbol, quant = false) {
+  const panels = quant ? 'quantPanels' : 'panels', sizes = quant ? 'quantSizes' : 'sizes'; let study = null, signals = {}, frameStudy = null;
+  const on = { ...prefs[panels] }, work = h('div', { class: `work ${quant ? 'quant' : ''}` }); let now = symbol, list = prefs.list || 'watch', query = '', lower = quant ? prefs.quantTab : 'actions', details = null, ask = 0, rows = [];
+  const layout = () => { for (const n of ['left', 'side', 'foot']) { work.classList.toggle(`no-${n}`, !on[n]); if (prefs[sizes][n] && on[n]) work.style.setProperty(`--${n}`, `${prefs[sizes][n]}px`); else work.style.removeProperty(`--${n}`); } };
   const grip = (name, axis, sign, low, high) => {
     const el = h('div', { class: `grip ${axis}`, role: 'separator', tabIndex: 0, 'aria-label': `Resize ${name} panel`, 'aria-orientation': axis === 'x' ? 'vertical' : 'horizontal' });
-    const size = (v) => { save({ sizes: { ...prefs.sizes, [name]: Math.round(Math.max(low, Math.min(high, v))) } }); layout(); }, current = () => (axis === 'x' ? el.parentElement.offsetWidth : el.parentElement.offsetHeight);
+    const size = (v) => { save({ [sizes]: { ...prefs[sizes], [name]: Math.round(Math.max(low, Math.min(high, v))) } }); layout(); }, current = () => (axis === 'x' ? el.parentElement.offsetWidth : el.parentElement.offsetHeight);
     el.addEventListener('pointerdown', (e) => { el.setPointerCapture(e.pointerId); const from = axis === 'x' ? e.clientX : e.clientY, was = current(), move = (m) => size(was + sign * ((axis === 'x' ? m.clientX : m.clientY) - from)); el.addEventListener('pointermove', move); el.addEventListener('pointerup', () => el.removeEventListener('pointermove', move), { once: true }); });
     el.addEventListener('keydown', (e) => { const d = { ArrowLeft: -16, ArrowRight: 16, ArrowUp: -16, ArrowDown: 16 }[e.key]; if (d) { size(current() + sign * d); e.preventDefault(); } }); return el;
   };
@@ -51,32 +55,42 @@ export function marketPage(page, symbol = prefs.symbol) {
   const picks = h('div', { class: 'scroll', role: 'listbox', 'aria-label': 'Shares' }), find = h('input', { type: 'search', placeholder: 'Filter shares', 'aria-label': 'Filter shares' });
   const drawPicks = () => {
     const q = query.toUpperCase(), chosen = q ? rows.filter((r) => r.symbol.includes(q) || r.name.toUpperCase().includes(q)) : list === 'watch' ? prefs.watch.map((s) => rows.find((r) => r.symbol === s) || { symbol: s, name: 'Not in the newest file', flags: [] }) : rows.filter((r) => r.studied).sort(list === 'rise' ? (a, b) => b.change - a.change : (a, b) => a.turnover_rank - b.turnover_rank);
-    picks.replaceChildren(...(chosen.length ? chosen.slice(0, 120).map((r) => h('button', { class: 'pick', role: 'option', 'aria-selected': String(r.symbol === now), 'data-symbol': r.symbol, onclick: () => choose(r.symbol) }, h('span', { class: 'sym cut' }, r.symbol), h('span', { class: 'num' }, price(r.close)), h('span', { class: 'sub cut' }, r.name || crore(r.turnover_median)), h('span', { class: `num ${tone(r.change)}` }, percent(r.change)))) : [empty(q ? 'No share matches' : 'Your watchlist is empty', q ? 'Search uses NSE symbols and the names known here.' : 'Use the star beside any share.')]));
+    picks.replaceChildren(...(chosen.length ? chosen.slice(0, 120).map((r) => h('button', { class: 'pick', role: 'option', 'aria-selected': String(r.symbol === now), 'data-symbol': r.symbol, onclick: () => choose(r.symbol) }, h('span', { class: 'sym cut' }, r.symbol, signals[r.symbol] && h('small', { class: `mark ${signals[r.symbol]}`, title: 'The model’s latest signal. It hasn’t passed testing.' }, signals[r.symbol])), h('span', { class: 'num' }, price(r.close)), h('span', { class: 'sub cut' }, r.name || crore(r.turnover_median)), h('span', { class: `num ${tone(r.change)}` }, percent(r.change)))) : [empty(q ? 'No share matches' : 'Your watchlist is empty', q ? 'Search uses NSE symbols and the names known here.' : 'Use the star beside any share.')]));
+    if (quant) readSignals(chosen.slice(0, 20).map((r) => r.symbol).filter((s) => !(s in signals)));
   };
+  const readSignals = (names) => { if (!names.length) return; for (const s of names) signals[s] = null; api('signals', { symbols: names.join(',') }, { fresh: 600000 }).then((d) => { Object.assign(signals, d.signals); drawPicks(); }).catch(() => {}); };
   find.addEventListener('input', () => { query = find.value.trim(); drawPicks(); });
   picks.addEventListener('keydown', (e) => { const d = { ArrowDown: 1, ArrowUp: -1 }[e.key]; if (!d) return; const all = [...picks.querySelectorAll('.pick')], next = all[all.indexOf(document.activeElement) + d]; if (next) { next.focus(); choose(next.dataset.symbol); } e.preventDefault(); });
   const left = h('section', { class: 'w-left' }, h('div', { class: 'w-head' }, segments([['watch', 'Watchlist'], ['busy', 'Most traded'], ['rise', 'Rising']], list, (v) => { list = v; save({ list: v }); find.value = query = ''; drawPicks(); }, 'List'), find), picks, grip('left', 'x', 1, 180, 460));
   // centre: chart
   const box = h('div', { class: 'chart' }), chart = new PriceChart(box), title = h('div', { style: { display: 'flex', 'align-items': 'center', gap: '9px', 'min-width': '0' } }), origin = h('div', { class: 'faint cut w-origin' });
-  chart.change({ kind: prefs.kind, averages: prefs.averages, marks: prefs.marks });
+  chart.change({ kind: prefs.kind, averages: prefs.averages, marks: prefs.marks, ...(quant ? { ...prefs.quant, levels: null } : {}) });
   const frames = segments([['5m', '5m'], ['15m', '15m'], ['1h', '1h'], ['1D', '1D'], ['1W', '1W']], prefs.frame, (v) => { save({ frame: v }); loadChart(); }, 'Bar length');
   const tools = h('button', { class: 'btn plain', onclick: () => menu(tools, ...[['Candles', 'kind'], ['Compare with Nifty 500', 'compare'], ['Dividends and splits', 'marks']].map(([text, key]) => h('label', {}, h('input', { type: 'checkbox', checked: key === 'kind' ? prefs.kind === 'candles' : prefs[key], onchange: (e) => { const v = key === 'kind' ? (e.target.checked ? 'candles' : 'line') : e.target.checked; save({ [key]: v }); if (key === 'compare') loadChart(); else chart.change({ [key]: v }); } }), text)),
-    ...[20, 50, 200].map((n) => h('label', {}, h('input', { type: 'checkbox', checked: prefs.averages.includes(n), onchange: (e) => { const v = e.target.checked ? [...prefs.averages, n].sort((a, b) => a - b) : prefs.averages.filter((x) => x !== n); save({ averages: v }); chart.change({ averages: v }); } }), `${n}-bar average`))) }, 'Indicators');
-  const toggle = (name, text) => h('button', { class: 'btn plain', 'aria-pressed': String(on[name]), title: `Show or hide ${text}`, onclick: (e) => { on[name] = !on[name]; save({ panels: { ...on } }); e.currentTarget.setAttribute('aria-pressed', String(on[name])); layout(); } }, text);
-  const middle = h('section', { class: 'w-chart' }, h('div', { class: 'w-head' }, title, frames, tools, h('span', { style: { flex: 1 } }), toggle('left', 'List'), toggle('side', 'Details'), toggle('foot', 'Records'), h('button', { class: 'btn plain', 'aria-label': 'Full screen', title: 'Full screen', onclick: () => (document.fullscreenElement ? document.exitFullscreen() : middle.requestFullscreen()) }, icon('full'))), origin, box);
+    ...(quant ? [['Bollinger bands', 'bands'], ['VWAP (intraday bars)', 'vwap'], ['Model signals (daily)', 'signals'], ['Stop and target', 'levels']] : []).map(([text, key]) => h('label', {}, h('input', { type: 'checkbox', checked: prefs.quant[key], onchange: (e) => { save({ quant: { ...prefs.quant, [key]: e.target.checked } }); dress(); } }), text)), ...[20, 50, 200].map((n) => h('label', {}, h('input', { type: 'checkbox', checked: prefs.averages.includes(n), onchange: (e) => { const v = e.target.checked ? [...prefs.averages, n].sort((a, b) => a - b) : prefs.averages.filter((x) => x !== n); save({ averages: v }); chart.change({ averages: v }); } }), `${n}-bar average`))) }, 'Indicators');
+  const dress = () => chart.change({ ...prefs.quant, signals: prefs.quant.signals && prefs.frame === '1D', lower: prefs.quant.lower === 'score' && prefs.frame !== '1D' ? 'rsi' : prefs.quant.lower, levels: prefs.quant.levels && study ? levelLines(study) : null });
+  const below = quant && h('select', { 'aria-label': 'Chart below the price', onchange: (e) => { save({ quant: { ...prefs.quant, lower: e.target.value } }); dress(); } }, [['rsi', 'RSI'], ['macd', 'MACD'], ['score', 'Model score (daily)'], ['none', 'Nothing below']].map(([v, t]) => h('option', { value: v, selected: v === prefs.quant.lower }, t)));
+  const toggle = (name, text) => h('button', { class: 'btn plain', 'aria-pressed': String(on[name]), title: `Show or hide ${text}`, onclick: (e) => { on[name] = !on[name]; save({ [panels]: { ...on } }); e.currentTarget.setAttribute('aria-pressed', String(on[name])); layout(); } }, text);
+  const middle = h('section', { class: 'w-chart' }, h('div', { class: 'w-head' }, title, frames, below, tools, h('span', { style: { flex: 1 } }), toggle('left', 'List'), toggle('side', quant ? 'Signal' : 'Details'), toggle('foot', quant ? 'Analysis' : 'Records'), h('button', { class: 'btn plain', 'aria-label': 'Full screen', title: 'Full screen', onclick: () => (document.fullscreenElement ? document.exitFullscreen() : middle.requestFullscreen()) }, icon('full'))), origin, box);
   const side = h('section', { class: 'w-side' }), sideBody = h('div', { class: 'scroll' }); side.append(grip('side', 'x', -1, 220, 520), sideBody);
-  const footBody = h('div', { class: 'scroll' }), foot = h('section', { class: 'w-foot' }, grip('foot', 'y', -1, 110, 520), tabs([['actions', 'Dividends and splits'], ['trades', 'Paper trades'], ['notes', 'My notes']], lower, (v) => { lower = v; drawFoot(); }), footBody);
+  const footBody = h('div', { class: 'scroll' }), foot = h('section', { class: 'w-foot' }, grip('foot', 'y', -1, 110, 520), tabs(quant ? [...QUANT_TABS, ['actions', 'Dividends and splits'], ['notes', 'My notes']] : [['actions', 'Dividends and splits'], ['trades', 'Paper trades'], ['notes', 'My notes']], lower, (v) => { lower = v; if (quant) save({ quantTab: v }); drawFoot(); }), footBody);
   async function loadChart() {
     const mine = ++ask, frame = prefs.frame, daily = frame.startsWith('1D') || frame === '1W'; chart.say(h('div', { style: { width: '260px' } }, bones(4))); origin.textContent = '';
     try {
       const [d, bench] = await Promise.all([api('candles', { symbol: now, frame }, { fresh: daily ? 600000 : 60000 }), prefs.compare && frame === '1D' ? api('benchmark', {}, { fresh: 3600000 }).catch(() => null) : null]);
       if (mine !== ask) return;
       if (!d.candles.length) { chart.say(empty(`No ${frame} prices for ${now}`, d.error, h('div', { style: { display: 'flex', gap: '8px' } }, h('button', { class: 'btn', onclick: loadChart }, 'Try again'), !daily && h('button', { class: 'btn main', onclick: () => frames.children[3].click() }, 'Show daily chart')))); return; }
-      chart.change({ compare: !!bench?.line }); chart.set({ candles: d.candles, actions: d.actions, intraday: !daily, benchmark: bench?.line }); origin.replaceChildren(fresh(d.fresh, d.date), h('span', { title: d.source }, `  ${d.source}`));
+      chart.change({ compare: !!bench?.line }); chart.set({ candles: d.candles, actions: d.actions, intraday: !daily, benchmark: bench?.line }); if (quant) { frameStudy = null; dress(); if (study) chart.study(lines(study)); if (lower === 'indicators') drawFoot(); } origin.replaceChildren(fresh(d.fresh, d.date), h('span', { title: d.source }, `  ${d.source}`));
       if (prefs.compare && !bench?.line) toast(frame === '1D' ? 'Nifty 500 prices aren’t available now' : 'Comparing works on the 1D chart');
     } catch (e) { if (mine === ask) chart.say(empty('The chart couldn’t load', e.message, h('button', { class: 'btn', onclick: loadChart }, 'Try again'))); }
   }
+  const lines = (d) => ({ marks: d.console.marks, scores: d.console.score_line });
   function drawFoot() {
+    if (quant && QUANT_TABS.some(([id]) => id === lower)) {
+      const mine = now, frame = prefs.frame;
+      if (lower === 'indicators') { frameStudy ||= api('indicators', { symbol: mine, frame }, { fresh: 120000 }); fill(footBody, () => frameStudy, (d) => (mine === now && frame === prefs.frame ? indicatorsTab(d) : null), 4); return; }
+      fill(footBody, () => api('quant', { symbol: mine }, { fresh: 600000 }), (d) => (mine === now ? quantTab(lower, d) : null), 4); return;
+    }
     if (lower === 'notes') { const text = h('textarea', { rows: 6, 'aria-label': `Notes on ${now}`, placeholder: `Notes on ${now}. Saved only in this browser.` }); text.value = prefs.notes[now] || ''; text.addEventListener('input', () => save({ notes: { ...prefs.notes, [now]: text.value } })); footBody.replaceChildren(h('div', { style: { padding: '10px 12px' } }, text)); return; }
     if (!details) { footBody.replaceChildren(bones(3)); return; }
     footBody.replaceChildren(lower === 'actions' ? actionsTable(details.actions) : tradesTable(details.paper));
@@ -87,13 +101,14 @@ export function marketPage(page, symbol = prefs.symbol) {
       h('div', { class: 'sidebox' }, h('h2', {}, 'Experiment group'), checkList(d.checks)),
       h('div', { class: 'sidebox' }, h('h2', {}, 'Measured'), pairs([['1 month', change(d.month)], ['1 year', change(d.year)], ['From 1-year high', percent(d.from_high, 1)], ['Volume vs normal', times(d.relative_volume)], ['Yearly swing (volatility)', percent(d.volatility, 0, false)], ['Normal daily value', crore(d.turnover_median)]])),
       h('div', { class: 'sidebox' }, h('h2', {}, 'Claude'), h('p', { class: 'soft' }, 'No saved opinion. Claude isn’t connected.'), h('button', { class: 'btn', style: { 'margin-top': '8px' }, onclick: () => askClaude(d.name || d.symbol) }, icon('claude'), 'Get a prompt')),
-      h('div', { class: 'sidebox', style: { display: 'flex', gap: '8px', 'flex-wrap': 'wrap' } }, h('a', { class: 'btn', href: `#/company/${encodeURIComponent(d.symbol)}` }, 'Company page'), h('a', { class: 'btn', href: `#/risk/${encodeURIComponent(d.symbol)}` }, 'Plan size')));
+      h('div', { class: 'sidebox', style: { display: 'flex', gap: '8px', 'flex-wrap': 'wrap' } }, h('a', { class: 'btn main', href: `#/quant/${encodeURIComponent(d.symbol)}` }, 'Quant terminal'), h('a', { class: 'btn', href: `#/company/${encodeURIComponent(d.symbol)}` }, 'Company page'), h('a', { class: 'btn', href: `#/risk/${encodeURIComponent(d.symbol)}` }, 'Plan size')));
   }
   function choose(next) {
-    now = next; save({ symbol: next }); history.replaceState(null, '', `#/market/${encodeURIComponent(next)}`); document.title = `${next} · TradeVex`; details = null;
+    now = next; save({ symbol: next }); study = frameStudy = null; history.replaceState(null, '', `#/${quant ? 'quant' : 'market'}/${encodeURIComponent(next)}`); document.title = `${next} · TradeVex`; details = null;
     title.replaceChildren(star(next), h('h1', {}, next)); for (const b of picks.querySelectorAll('.pick')) b.setAttribute('aria-selected', String(b.dataset.symbol === next));
     loadChart(); drawFoot(); sideBody.replaceChildren(bones(8));
-    api('company', { symbol: next }, { fresh: 600000 }).then((d) => { if (now !== next) return; details = d; drawSide(d); drawFoot(); }).catch((e) => { if (now !== next) return; sideBody.replaceChildren(empty(`No details for ${next}`, e.message)); details = { actions: [], paper: [] }; drawFoot(); });
+    api('company', { symbol: next }, { fresh: 600000 }).then((d) => { if (now !== next) return; details = d; if (!quant) drawSide(d); if (!quant || lower === 'actions') drawFoot(); }).catch((e) => { if (now !== next) return; if (!quant) sideBody.replaceChildren(empty(`No details for ${next}`, e.message)); details = { actions: [], paper: [] }; if (!quant || lower === 'actions') drawFoot(); });
+    if (quant) fill(sideBody, () => api('quant', { symbol: next }, { fresh: 600000 }), (d) => { if (now !== next) return null; study = d; if (chart.bars.length) chart.study(lines(d)); dress(); return signalConsole(d); }, 8);
   }
   work.append(left, middle, side, foot); layout(); page.replaceChildren(work); choose(symbol); picks.replaceChildren(bones(8));
   shares().then((d) => { rows = d.rows; drawPicks(); }).catch((e) => picks.replaceChildren(empty('Shares couldn’t load', e.message)));
@@ -163,7 +178,7 @@ export function companyPage(page, symbol = prefs.symbol) {
   const load = () => { chart.say(h('div', { style: { width: '240px' } }, bones(4))); api('candles', { symbol, frame: '1D' }, { fresh: 600000 }).then((d) => chart.set({ candles: d.candles, actions: d.actions, span: 260 })).catch((e) => chart.say(empty('No daily prices', e.message))); }; load();
   const main = api('company', { symbol }, { fresh: 600000 });
   main.then((d) => head.append(h('span', { class: 'soft' }, d.name), h('span', { style: { 'font-size': '16.5px', 'font-weight': 600 } }, price(d.close)), change(d.change), fresh(d.fresh, d.date))).catch(() => {});
-  head.append(h('div', { class: 'right', style: { order: 9 } }, h('a', { class: 'btn', href: `#/risk/${encodeURIComponent(symbol)}` }, 'Plan size'), h('button', { class: 'btn', onclick: () => askClaude(symbol) }, icon('claude'), 'Ask Claude')));
+  head.append(h('div', { class: 'right', style: { order: 9 } }, h('a', { class: 'btn', href: `#/quant/${encodeURIComponent(symbol)}` }, 'Quant terminal'), h('a', { class: 'btn', href: `#/risk/${encodeURIComponent(symbol)}` }, 'Plan size'), h('button', { class: 'btn', onclick: () => askClaude(symbol) }, icon('claude'), 'Ask Claude')));
   fill(figures, () => main, (d) => [pairs([['1 month', change(d.month)], ['1 year', change(d.year)], ['From 1-year high', percent(d.from_high, 1)], ['Volatility, yearly', percent(d.volatility, 0, false)], ['Normal daily value', `${crore(d.turnover_median)}, rank ${whole(d.turnover_rank)}`], ['Above 200-day average', d.above_200 === null ? 'Unknown' : d.above_200 ? 'Yes' : 'No']]), d.flags.map((f) => h('div', { style: { 'margin-top': '8px' } }, tag('stale', f)))]);
   fill(actions, () => main, (d) => actionsTable(d.actions)); fill(paper, () => main, (d) => [h('h3', {}, 'Experiment group'), checkList(d.checks), h('h3', { style: { 'margin-top': '12px' } }, 'Paper trades'), d.paper.length ? tradesTable(d.paper) : h('p', { class: 'soft' }, 'None'), prefs.notes[symbol] && [h('h3', { style: { 'margin-top': '12px' } }, 'My notes'), h('p', { style: { 'white-space': 'pre-wrap' } }, prefs.notes[symbol])]]);
   const yahoo = api('profile', { symbol }, { fresh: 3600000 }).then((d) => { if (d.error) throw new Error(d.error); return d; });

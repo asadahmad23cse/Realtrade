@@ -4,6 +4,7 @@ import { h, price, lakh, percent } from './core.js';
 const INK = { grid: '#19212d', axis: '#8290a3', up: '#1fa583', down: '#e5646e', accent: '#5b8def', text: '#e7ebf2', surface: '#10151d', cross: '#5b6a7f', plate: '#26324a' };
 const AVERAGE = { 20: '#9d7cf0', 50: '#b9822a', 200: '#5b8def' };
 const FONT = '11.5px Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif';
+const EXTRA = { band: '#8d9bb0', vwap: '#4fb3bf', lower: '#9db7f5', second: '#dda64a' };
 const AXIS = 66, FOOT = 24;
 const zone = (intraday) => ({ timeZone: intraday ? 'Asia/Kolkata' : 'UTC' });
 
@@ -26,12 +27,24 @@ export class PriceChart {
       let sum = 0; this.means[n] = this.bars.map((b, i) => { sum += b.c; if (i >= n) sum -= this.bars[i - n].c; return i >= n - 1 ? sum / n : null; });
     }
     if (benchmark) { const at = new Map(benchmark); let last = null; this.benchmark = this.bars.map((b) => (last = at.get(b.t) ?? last)); }
-    this.marks = [];
+    this.marks = []; this.extras();
     for (const a of actions) { const i = this.bars.findIndex((b) => b.t >= a.time); if (i >= 0 && a.time >= this.bars[0].t && a.kind !== 'other') this.marks.push({ i, ...a }); }
     this.show(span || (intraday ? 150 : 180)); this.say(null);
     const last = this.bars.at(-1);
     if (last) this.box.setAttribute('aria-label', `Price chart. Last close ${price(last.c)}. Use the arrow keys to read each bar, plus and minus to zoom.`);
   }
+
+  /** Bollinger bands, day-by-day VWAP, RSI and MACD, each from the bars up to that point. Same formulas as the server's table. */
+  extras() {
+    const B = this.bars, n = B.length, ema = (values, span) => { const k = 2 / (span + 1); let e = values[0]; return values.map((v, i) => (e = i ? v * k + e * (1 - k) : v)); };
+    this.band = B.map((_, i) => { if (i < 19) return null; const part = B.slice(i - 19, i + 1).map((b) => b.c), m = part.reduce((a, v) => a + v, 0) / 20, sd = Math.sqrt(part.reduce((a, v) => a + (v - m) ** 2, 0) / 19); return [m - 2 * sd, m + 2 * sd]; });
+    this.rsi = B.map((_, i) => { if (i < 14) return null; let up = 0, down = 0; for (let j = i - 13; j <= i; j++) { const d = B[j].c - B[j - 1].c; if (d > 0) up += d; else down -= d; } return up + down ? (100 * up) / (up + down) : null; });
+    const close = B.map((b) => b.c), fast = ema(close, 12), slow = ema(close, 26); this.macd = fast.map((v, i) => v - slow[i]); const signal = n ? ema(this.macd, 9) : []; this.macdSignal = signal.map((v, i) => (i < 25 ? null : v)); this.macd = this.macd.map((v, i) => (i < 25 ? null : v));
+    let today = null, paid = 0, traded = 0; this.vwap = this.intraday ? B.map((b) => { const d = Math.floor((b.t + 19800) / 86400); if (d !== today) { today = d; paid = traded = 0; } paid += ((b.h + b.l + b.c) / 3) * b.v; traded += b.v; return traded ? paid / traded : null; }) : [];
+  }
+
+  /** The model's signal changes and its daily score, drawn only on the daily chart. */
+  study({ marks = [], scores = [] }) { const at = new Map(this.bars.map((b, i) => [b.t, i])); this.signals = marks.map((m) => ({ i: at.get(m.time), side: m.side })).filter((m) => m.i !== undefined); const line = new Map(scores); this.score = this.bars.map((b) => line.get(b.t) ?? null); this.draw(); }
 
   show(count) { const end = this.bars.length + 3; this.view = [Math.max(-2, end - count), end]; this.draw(); }
 
@@ -79,22 +92,26 @@ export class PriceChart {
     const g = canvas.getContext('2d'); g.setTransform(scale, 0, 0, scale, 0, 0); g.clearRect(0, 0, W, H); g.font = FONT; g.textBaseline = 'middle';
     this.width = W - AXIS; if (!this.bars.length) return;
     const [a, b] = this.view, first = Math.max(0, Math.floor(a)), last = Math.min(this.bars.length - 1, Math.ceil(b)), seen = this.bars.slice(first, last + 1); if (!seen.length) return;
-    const unit = this.width / (b - a), X = (i) => (i + 0.5 - a) * unit, floor = H - FOOT, volumeTop = floor - Math.min(90, floor * 0.17), top = Math.max(34, this.read.offsetHeight + 12);
+    const unit = this.width / (b - a), X = (i) => (i + 0.5 - a) * unit, deep = H - FOOT, lower = { rsi: this.rsi, macd: this.macd, score: this.score }[this.options.lower], lowerH = lower ? Math.max(58, Math.min(120, deep * 0.22)) : 0, floor = deep - lowerH, volumeTop = floor - Math.min(90, floor * 0.17), top = Math.max(34, this.read.offsetHeight + 12);
     const compare = this.options.compare && this.benchmark, base = this.bars[first].c, baseMark = compare && this.benchmark.slice(first).find((v) => v);
     const own = (v) => (compare ? v / base - 1 : v), against = (v) => (v && baseMark ? v / baseMark - 1 : null);
     const line = this.options.kind === 'line' || compare;
     let low = Infinity, high = -Infinity; const meet = (v) => { if (v !== null && v !== undefined) { if (v < low) low = v; if (v > high) high = v; } };
     for (const bar of seen) { meet(own(line ? bar.c : bar.l)); meet(own(line ? bar.c : bar.h)); }
     if (compare) for (let i = first; i <= last; i++) meet(against(this.benchmark[i]));
+    const bands = this.options.bands && !compare, vwap = this.options.vwap && !compare && this.intraday, levels = !compare && this.options.levels ? this.options.levels : [];
+    if (bands) for (let i = first; i <= last; i++) if (this.band[i]) { meet(this.band[i][0]); meet(this.band[i][1]); }
+    for (const l of levels) meet(l.price);
     const pad = (high - low || Math.abs(high) * 0.02 || 1) * 0.06; low -= pad; high += pad;
     const bottom = volumeTop - 8, Y = (v) => top + ((high - v) / (high - low)) * (bottom - top), label = (v) => (compare ? percent(v, 1) : price(v));
     // grid and price scale
     const rough = (high - low) / Math.max(3, Math.floor((bottom - top) / 52)), power = 10 ** Math.floor(Math.log10(rough)), step = [1, 2, 2.5, 5, 10].map((n) => n * power).find((n) => n >= rough);
     g.strokeStyle = INK.grid; g.fillStyle = INK.axis; g.lineWidth = 1; g.beginPath();
     for (let v = Math.ceil(low / step) * step; v < high; v += step) { const y = Math.round(Y(v)) + 0.5; g.moveTo(0, y); g.lineTo(this.width, y); g.fillText(label(v), this.width + 8, y); }
-    g.stroke(); this.dates(g, X, first, last, floor);
+    g.stroke(); this.dates(g, X, first, last, deep);
     g.save(); g.beginPath(); g.rect(0, 0, this.width, floor); g.clip();
     // volume
+    if (bands) { g.fillStyle = '#8d9bb012'; g.beginPath(); let started = false; for (let i = first; i <= last; i++) if (this.band[i]) { if (started) g.lineTo(X(i), Y(this.band[i][1])); else g.moveTo(X(i), Y(this.band[i][1])); started = true; } for (let i = last; i >= first; i--) if (this.band[i]) g.lineTo(X(i), Y(this.band[i][0])); g.fill(); }
     const most = Math.max(...seen.map((s) => s.v), 1), body = Math.max(1, Math.min(14, unit * 0.68));
     for (let i = first; i <= last; i++) { const s = this.bars[i], tall = (s.v / most) * (floor - volumeTop); g.fillStyle = s.c >= s.o ? '#1fa58355' : '#e5646e55'; g.fillRect(X(i) - body / 2, floor - tall, body, tall); }
     const path = (get, color, wide = 1.5) => { g.strokeStyle = color; g.lineWidth = wide; g.lineJoin = 'round'; g.beginPath(); let on = false; for (let i = first; i <= last; i++) { const v = get(i); if (v === null || v === undefined) { on = false; continue; } if (on) g.lineTo(X(i), Y(v)); else g.moveTo(X(i), Y(v)); on = true; } g.stroke(); };
@@ -105,18 +122,35 @@ export class PriceChart {
       if (rise && body > 3) g.strokeRect(x - body / 2 + 0.5, y1, body - 1, Math.max(1, y2 - y1)); else g.fillRect(x - body / 2, y1, body, Math.max(1, y2 - y1));
     }
     if (compare) path((i) => against(this.benchmark[i]), INK.accent, 2); else for (const n of this.options.averages) path((i) => this.means[n][i], AVERAGE[n]);
+    if (bands) for (const side of [0, 1]) path((i) => this.band[i]?.[side], EXTRA.band, 1);
+    if (vwap) path((i) => this.vwap[i], EXTRA.vwap);
+    for (const l of levels) { const y = Math.round(Y(l.price)) + 0.5; g.strokeStyle = { stop: INK.down, target: INK.up }[l.kind] || INK.axis; g.setLineDash([6, 4]); g.lineWidth = 1; g.beginPath(); g.moveTo(0, y); g.lineTo(this.width, y); g.stroke(); g.setLineDash([]); g.fillStyle = INK.text; g.textAlign = 'right'; g.fillText(`${l.name} ${price(l.price)}`, this.width - 8, y - 9); g.textAlign = 'left'; }
+    if (this.options.signals && !compare) for (const s of this.signals || []) if (s.i >= first && s.i <= last) { // triangle below the bar for BUY, above it for SELL
+      const b = this.bars[s.i], x = X(s.i), y = s.side > 0 ? Y(line ? b.c : b.l) + 9 : Y(line ? b.c : b.h) - 9, d = s.side > 0 ? 1 : -1; g.beginPath(); g.moveTo(x, y - 4 * d); g.lineTo(x + 5, y + 5 * d); g.lineTo(x - 5, y + 5 * d); g.closePath(); g.lineWidth = 3; g.strokeStyle = INK.surface; g.stroke(); g.fillStyle = s.side > 0 ? INK.up : INK.down; g.fill(); }
     if (this.options.marks) for (const m of this.marks) if (m.i >= first && m.i <= last) { const x = X(m.i); g.fillStyle = INK.plate; g.beginPath(); g.arc(x, volumeTop - 4, 8, 0, 7); g.fill(); g.fillStyle = INK.text; g.textAlign = 'center'; g.fillText({ dividend: 'D', split: 'S', scheme: 'R' }[m.kind], x, volumeTop - 3.5); g.textAlign = 'left'; }
     g.restore();
+    if (lower) this.lower(g, { lower, X, first, last, from: floor, to: deep });
     const plate = (v, color, ink = '#fff') => { const y = Math.max(8, Math.min(bottom + 6, Y(v))); g.fillStyle = color; g.fillRect(this.width + 1, y - 9, AXIS - 2, 18); g.fillStyle = ink; g.fillText(label(v), this.width + 8, y); };
     const newest = this.bars.at(-1); if (own(newest.c) > low && own(newest.c) < high) plate(own(newest.c), newest.c >= newest.o ? '#14745c' : '#a33f48');
     // crosshair
     const at = this.hover && this.bars[this.hover.i] ? this.hover.i : this.bars.length - 1;
     if (this.hover) {
-      g.strokeStyle = INK.cross; g.lineWidth = 1; g.setLineDash([3, 3]); g.beginPath(); const x = Math.round(X(at)) + 0.5; g.moveTo(x, 0); g.lineTo(x, floor);
+      g.strokeStyle = INK.cross; g.lineWidth = 1; g.setLineDash([3, 3]); g.beginPath(); const x = Math.round(X(at)) + 0.5; g.moveTo(x, 0); g.lineTo(x, deep);
       if (this.hover.y !== null && this.hover.y < bottom) { const y = Math.round(this.hover.y) + 0.5; g.moveTo(0, y); g.lineTo(this.width, y); g.stroke(); g.setLineDash([]); plate(high - ((y - top) / (bottom - top)) * (high - low), INK.plate); } else g.stroke();
       g.setLineDash([]);
     }
     const before = this.read.offsetHeight; this.describe(at, compare, own, against); if (this.read.offsetHeight !== before) this.draw(); // the legend took another line
+  }
+
+  lower(g, { lower, X, first, last, from, to }) {
+    const name = this.options.lower, second = name === 'macd' ? this.macdSignal : null, marks = { rsi: [30, 70], macd: [0], score: [-0.3, 0.3] }[name], values = lower.slice(first, last + 1).concat(second ? second.slice(first, last + 1) : []).filter((v) => v !== null);
+    let low = Math.min(...values, ...marks), high = Math.max(...values, ...marks); if (name === 'rsi') { low = 0; high = 100; } const top = from + 24, y = (v) => top + ((high - v) / (high - low || 1)) * (to - 6 - top), show = (v) => (name === 'rsi' ? v.toFixed(0) : v.toFixed(2));
+    g.strokeStyle = '#2d3949'; g.lineWidth = 1; g.beginPath(); g.moveTo(0, from + 0.5); g.lineTo(this.width + AXIS, from + 0.5); g.stroke();
+    g.save(); g.beginPath(); g.rect(0, from, this.width, to - from); g.clip(); g.strokeStyle = INK.grid; g.beginPath(); for (const m of marks) { g.moveTo(0, Math.round(y(m)) + 0.5); g.lineTo(this.width, Math.round(y(m)) + 0.5); } g.stroke();
+    for (const [list, color] of [[second, EXTRA.second], [lower, EXTRA.lower]]) { if (!list) continue; g.strokeStyle = color; g.lineWidth = 1.5; g.beginPath(); let on = false; for (let i = first; i <= last; i++) { const v = list[i]; if (v === null || v === undefined) { on = false; continue; } if (on) g.lineTo(X(i), y(v)); else g.moveTo(X(i), y(v)); on = true; } g.stroke(); }
+    g.restore(); g.fillStyle = INK.axis; marks.forEach((m, k) => { if (!k || Math.abs(y(m) - y(marks[0])) > 13) g.fillText(show(m), this.width + 8, y(m)); });
+    const i = this.hover && this.bars[this.hover.i] ? this.hover.i : this.bars.length - 1, v = lower[i], text = { rsi: 'RSI (14)', macd: 'MACD (12, 26)', score: 'Model score' }[name]; let x = 12;
+    for (const [words, color] of [[`${text}  ${v === null || v === undefined ? '–' : show(v)}`, EXTRA.lower], second && [`Signal (9)  ${second[i] === null ? '–' : show(second[i])}`, EXTRA.second]].filter(Boolean)) { g.fillStyle = color; g.fillRect(x, from + 11, 12, 2); g.fillStyle = INK.text; g.fillText(words, x + 17, from + 12.5); x += g.measureText(words).width + 34; }
   }
 
   dates(g, X, first, last, floor) {
@@ -136,7 +170,7 @@ export class PriceChart {
     const item = (name, value, tone) => h('span', {}, name, ' ', h('b', { class: tone }, value)), key = (color, name, value) => h('span', {}, h('i', { class: 'key', style: { background: color } }), name, ' ', h('b', {}, value));
     const mark = this.options.marks && this.marks.find((m) => m.i === i);
     this.read.replaceChildren(h('b', {}, when), ...(compare ? [key(INK.text, 'Share', percent(own(s.c), 1)), key(INK.accent, 'Nifty 500', percent(against(this.benchmark[i]), 1)), h('span', {}, 'since the left edge')]
-      : [item('O', price(s.o)), item('H', price(s.h)), item('L', price(s.l)), item('C', price(s.c)), h('b', { class: move > 0 ? 'up' : move < 0 ? 'down' : '' }, percent(move)), item('Vol', lakh(s.v)), ...this.options.averages.map((n) => key(AVERAGE[n], `${n}-bar`, price(this.means[n][i])))]), mark ? h('b', {}, mark.text) : '');
+      : [item('O', price(s.o)), item('H', price(s.h)), item('L', price(s.l)), item('C', price(s.c)), h('b', { class: move > 0 ? 'up' : move < 0 ? 'down' : '' }, percent(move)), item('Vol', lakh(s.v)), ...this.options.averages.map((n) => key(AVERAGE[n], `${n}-bar`, price(this.means[n][i]))), this.options.bands && this.band[i] ? key(EXTRA.band, 'Bollinger', `${price(this.band[i][0])} to ${price(this.band[i][1])}`) : '', this.options.vwap && this.intraday ? key(EXTRA.vwap, 'VWAP', price(this.vwap[i])) : '', this.options.signals && this.signals?.some((m) => m.i === i) ? h('b', {}, `Model turned to ${this.signals.find((m) => m.i === i).side > 0 ? 'BUY' : 'SELL'}`) : '']), mark ? h('b', {}, mark.text) : '');
   }
 }
 
@@ -146,17 +180,18 @@ export function spark(values) {
   return svg('svg', { viewBox: '0 0 74 24', class: 'spark', 'aria-hidden': 'true' }, svg('path', { d: values.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)} ${y(v).toFixed(1)}`).join(''), fill: 'none', stroke: '#8290a3', 'stroke-width': 1.5 }), svg('circle', { cx: x(values.length - 1), cy: y(values.at(-1)), r: 2, fill: '#e7ebf2' }));
 }
 
-/** One line over time with a readable hover. points: [seconds, value]. */
-export function lineChart(points, { format, label, middle }) {
-  const box = h('div', { class: 'chart', style: { height: '132px' } }), canvas = h('canvas', {}), read = h('div', { class: 'read' }); box.append(canvas, read); box.setAttribute('role', 'img'); box.setAttribute('aria-label', `${label}: latest ${format(points.at(-1)[1])}`);
+/** One line over time with a readable hover. points: [seconds, value]. against: a second line of values on the same scale. */
+export function lineChart(points, { format, label, middle, against, names, height = 132 }) {
+  const box = h('div', { class: 'chart', style: { height: `${height}px` } }), canvas = h('canvas', {}), read = h('div', { class: 'read' }); box.append(canvas, read); box.setAttribute('role', 'img'); box.setAttribute('aria-label', `${label}: latest ${format(points.at(-1)[1])}`);
   let at = null;
   const paint = () => {
     const W = box.clientWidth, H = box.clientHeight, s = devicePixelRatio || 1; if (!W) return; canvas.width = W * s; canvas.height = H * s; const g = canvas.getContext('2d'); g.scale(s, s); g.font = FONT; g.textBaseline = 'middle';
-    const all = points.map((p) => p[1]).concat(middle ?? []), low = Math.min(...all), high = Math.max(...all), X = (i) => 2 + (i / (points.length - 1)) * (W - 52), Y = (v) => 30 + ((high - v) / (high - low || 1)) * (H - 44);
+    const all = points.map((p) => p[1]).concat(middle ?? [], against ?? []), low = Math.min(...all), high = Math.max(...all), X = (i) => 2 + (i / (points.length - 1)) * (W - 52), Y = (v) => 30 + ((high - v) / (high - low || 1)) * (H - 44);
     g.strokeStyle = INK.grid; g.fillStyle = INK.axis; g.beginPath(); for (const v of middle === undefined ? [low, high] : [low, middle, high]) { g.moveTo(0, Y(v)); g.lineTo(W - 48, Y(v)); g.fillText(format(v), W - 42, Y(v)); } g.stroke();
+    if (against) { g.strokeStyle = INK.axis; g.lineWidth = 2; g.beginPath(); against.forEach((v, i) => (i ? g.lineTo(X(i), Y(v)) : g.moveTo(X(i), Y(v)))); g.stroke(); }
     g.strokeStyle = INK.accent; g.lineWidth = 2; g.lineJoin = 'round'; g.beginPath(); points.forEach((p, i) => (i ? g.lineTo(X(i), Y(p[1])) : g.moveTo(X(i), Y(p[1])))); g.stroke();
     const i = at ?? points.length - 1; g.fillStyle = INK.surface; g.beginPath(); g.arc(X(i), Y(points[i][1]), 6, 0, 7); g.fill(); g.fillStyle = INK.accent; g.beginPath(); g.arc(X(i), Y(points[i][1]), 4, 0, 7); g.fill();
-    read.replaceChildren(h('span', {}, new Intl.DateTimeFormat('en-IN', { day: 'numeric', month: 'short', timeZone: 'UTC' }).format(new Date(points[i][0] * 1000))), h('b', {}, format(points[i][1])));
+    read.replaceChildren(h('span', {}, new Intl.DateTimeFormat('en-IN', { day: 'numeric', month: 'short', year: against ? 'numeric' : undefined, timeZone: 'UTC' }).format(new Date(points[i][0] * 1000))), ...(against ? [[INK.accent, names[0], points[i][1]], [INK.axis, names[1], against[i]]].map(([c, n, v]) => h('span', {}, h('i', { class: 'key', style: { background: c } }), n, ' ', h('b', {}, format(v)))) : [h('b', {}, format(points[i][1]))]));
   };
   canvas.addEventListener('pointermove', (e) => { at = Math.max(0, Math.min(points.length - 1, Math.round(((e.offsetX - 2) / (box.clientWidth - 52)) * (points.length - 1)))); paint(); }); canvas.addEventListener('pointerleave', () => { at = null; paint(); });
   new ResizeObserver(paint).observe(box); return box;

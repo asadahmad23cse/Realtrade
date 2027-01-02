@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -9,8 +10,8 @@ from types import SimpleNamespace
 
 from research import results_drift as experiment
 from src.dashboard import experiment_status
-from src.dashboard.terminal import clock
-from src.dashboard.terminal.nse import Nse
+from src.dashboard.terminal import clock, quant
+from src.dashboard.terminal.nse import NoData, Nse
 from src.dashboard.terminal.yahoo import INDICES, SECTORS, Yahoo, newest
 from src.execution.broker import LIVE_TRADING_ENABLED
 from src.experiment.journal import JournalError
@@ -26,10 +27,12 @@ MISSING_PAPER = [
     ("Partial fills", "The simulator can model them, but the paper account doesn't store them."),
     ("Comparison with Nifty 500", "Needs daily account values. They start with the first trade."),
 ]
+MARKET_TEST = Path("research_log/console_signal.json")  # written by research/console_signal.py
 FAMILIES = {
     "india_selection": ("Indian share selection rules", "Failed", "No rule beat both benchmarks after costs in 2020-2026."),
     "india_selection_plan": ("Plan for the share selection test", "Plan", "Written before the final years were opened."),
     "model_scope": ("One model per share or one shared model", "Failed", "Neither ranked shares reliably."),
+    "console_signal": ("Quant terminal signal, all shares", "Failed", "Shares marked BUY did not beat the other shares by enough."),
     "btc_single_input": ("Bitcoin inputs, one at a time", "Failed", "None stayed significant after counting every trial."),
     "btc_walk_forward": ("Bitcoin models, walk-forward", "Failed", "No model made money after costs."),
 }
@@ -58,6 +61,7 @@ class Terminal:
         self._journal, self._heads, self._log = journal, heads, log
         self.store = self.portfolio_tracker = None
         self.config: dict = {}
+        self._studies: dict = {}
 
     @property
     def journal(self) -> Path:
@@ -195,6 +199,42 @@ class Terminal:
                     "error": answer["error"]}
         return {"symbol": symbol, "frame": frame, "candles": answer["candles"], "source": "Yahoo Finance, unofficial", "actions": [], "error": None,
                 "fresh": clock.freshness(date.fromisoformat(answer["date"]), now, moving=True), "date": answer["date"], "last": answer["last"]}
+
+    def _once(self, kind: str, symbol: str, extra, make):
+        """Keep the calculations of the newest day, which can't change until a new file arrives."""
+        key = (self.nse.load()["date"], kind, symbol, extra)
+        if key not in self._studies:
+            if len(self._studies) > 300:
+                self._studies.clear()
+            self._studies[key] = make()
+        return self._studies[key]
+
+    def quant(self, symbol: str) -> dict:
+        """Signal, statistics, levels and backtests of one share, from the daily files."""
+        loaded = self.nse.load()
+        bars = self.nse.candles(symbol)
+        index = self.yahoo.benchmark().get("line")
+        made = self._once("study", symbol, bool(index), lambda: quant.study(quant.bars_from(bars), index))
+        tested = json.loads(MARKET_TEST.read_text(encoding="utf-8")) if MARKET_TEST.exists() else None
+        return {"symbol": symbol, "date": loaded["date"].isoformat(), "fresh": clock.freshness(loaded["date"], self.now()), "flags": self.nse.row(symbol)["flags"],
+                "market_test": tested, **made}
+
+    def indicators(self, symbol: str, frame: str) -> dict:
+        found = self.candles(symbol, frame)
+        if not found["candles"]:
+            raise NoData(found["error"] or f"No {frame} prices for {symbol}")
+        return {"symbol": symbol, "frame": frame, "source": found["source"], "fresh": found["fresh"], "date": found["date"],
+                **quant.indicators(quant.bars_from(found["candles"]))}
+
+    def signals(self, symbols: list[str]) -> dict:
+        """Only the model's latest signal, for the list of shares. None when there is too little history."""
+        def one(symbol: str) -> str | None:
+            try:
+                history = quant.signal_history(quant.features(quant.bars_from(self.nse.candles(symbol)), quant.MIN_SIGNAL))
+            except (NoData, ValueError):
+                return None
+            return None if math.isnan(history["score"].iloc[-1]) else ("SELL", "HOLD", "BUY")[int(history["side"].iloc[-1]) + 1]
+        return {"signals": {s: self._once("signal", s, None, lambda s=s: one(s)) for s in symbols}}
 
     def company(self, symbol: str) -> dict:
         loaded = self.nse.load()
