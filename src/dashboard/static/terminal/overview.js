@@ -41,7 +41,7 @@ export function overviewPage(page, _, tries = 0) {
       if (what === 'account') {
         if (own.length < 2) { chart.replaceChildren(empty('Your account’s line starts with its second session', 'Until then there is no performance to show.')); return; }
         const since = line.filter(([t]) => t >= at(own[0].day)), base = since[0]?.[1];
-        chart.replaceChildren(areaChart([{ name: 'Automatic account', color: GOLD, points: own.map((p) => [at(p.day), p.value / a.capital - 1]) }, ...(base ? [{ name: 'Nifty 500', color: GREY, points: since.map(([t, v]) => [t, v / base - 1]) }] : [])], { format: (v) => percent(v, 1), line: 0, height: 300, label: 'Paper account against the Nifty 500 since the start' })); return;
+        chart.replaceChildren(areaChart([{ name: 'Automatic account', color: GOLD, points: own.map((p) => [at(p.day), p.value / a.capital - 1]) }, ...(base ? [{ name: 'Nifty 500 without dividends', color: GREY, points: since.map(([t, v]) => [t, v / base - 1]) }] : [])], { format: (v) => percent(v, 1), line: 0, height: 300, label: 'Paper account against the Nifty 500 since the start' })); return;
       }
       if (!line.length) { chart.replaceChildren(empty('Nifty 500 prices aren’t available', b.error?.message || b.error)); return; }
       const part = line.slice(-SPANS[span]); chart.replaceChildren(areaChart([{ name: 'Nifty 500', color: GOLD, points: part }], { format: (v) => whole(v), height: 300, label: `Nifty 500 over ${span}`, read: (i, first, now) => [h('b', {}, price(now[1])), h('span', {}, change(now[1] / first[1] - 1), ` since ${day(new Date(first[0] * 1000).toISOString().slice(0, 10))}`)] }));

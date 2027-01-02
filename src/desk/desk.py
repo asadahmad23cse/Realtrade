@@ -3,6 +3,8 @@ The signals desk: scans the market after each close, records every signal, runs 
 
 - A signal counts only if it was recorded before the market open at which it would be bought. Otherwise it is `missed`.
 - Every signal is followed to its end, also when the risk engine refused it. Only accepted ones use paper money.
+- Prices on the day are provisional: Yahoo is unofficial, and its close is often an estimate. So each signal is worked
+  out again once NSE's files cover it. Only signals that NSE's prices confirm are evidence for a rule.
 - The automatic and the manual account are separate. Both must pass PortfolioRiskGuard, with the limits of config.yaml.
 - Nothing here knows a broker.
 """
@@ -25,8 +27,9 @@ from src.experiment.journal import JournalError
 from src.risk.india_charges import IST, delivery_charges
 from src.risk.kelly import PortfolioRiskGuard
 from src.desk import claude, measure, rules, simulate
+from src.desk.history import History
 from src.desk.ledger import Ledger
-from src.desk.prices import Feed, Panel, first_open
+from src.desk.prices import MOST_DIFFERENT, Feed, Panel, first_open
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +79,7 @@ class Desk:
         self.now = now or (lambda: datetime.now(IST))
         self.names = names or (lambda: {})
         self._busy = threading.Lock()
+        self._past: tuple | None = None
         self.state: dict = {"running": False, "last_try": None, "problem": None}
 
     # ---- set up --------------------------------------------------------------------------------------------
@@ -89,8 +93,11 @@ class Desk:
         book = self.ledger.read()
         if "start" not in book["account"]:
             self.ledger.add("account", "start", {"capital": self.capital(), "risk_percent": RISK, "limits": self.limits, "gate": measure.GATE}, now)
+        self.ledger.add("method", str(measure.METHOD), {"gate": measure.GATE, "compared_with": "the average of the 500 most traded shares on the signal day, with dividends",
+                                                        "counts": "signals recorded in time that NSE's files confirm, after their whole time limit"}, now)
         for rule in rules.STRATEGIES.values():
-            self.ledger.add("rules", f"{rule.id}@{rules.VERSION}", rules.definition(rule), now)
+            self.ledger.add("rules", f"{rule.id}@{rule.version}", rules.definition(rule), now)
+            self.ledger.add("code", f"{rule.id}@{rule.version}", {"sha256": rules.code()}, now)
         return self.ledger.read()
 
     # ---- the daily run -------------------------------------------------------------------------------------
@@ -103,6 +110,7 @@ class Desk:
         self.state |= {"running": True, "last_try": now.isoformat(timespec="seconds")}
         try:
             message = self._run(now, again)
+            self._confirm(now)
             self.state["problem"] = None if message.startswith(("Scanned", "Up to date")) else message
         except (NoData, JournalError) as error:
             message = self.state["problem"] = str(error)
@@ -215,17 +223,92 @@ class Desk:
         ratio = now / signal["close"] if now and math.isfinite(now) else 1.0
         return float(ratio) if abs(ratio - 1) > 0.08 else 1.0
 
-    def _market(self, panel: Panel, first: pd.Timestamp, last: pd.Timestamp, at_open: bool) -> float | None:
-        """The average of the studied shares over the same days: the fair comparison for a trade."""
-        start, end = panel.prices["open"].loc[first], panel.prices["open" if at_open else "close"].loc[last]
-        found = (end / start - 1).dropna()
-        return float(found.mean()) if len(found) else None
+    def _confirm(self, now: datetime) -> None:
+        """
+        Work out each signal again from NSE's files alone, once they cover its whole time limit. Written once, never edited.
+
+        Evidence is a signal that NSE's closing prices give too, with the result at NSE's prices. Anything else stays in
+        the record as exploratory. The paper account keeps what was traded on the day.
+        """
+        book, newest = self.ledger.read(), self.feed.official_to()
+        version = {name: rule.version for name, rule in rules.STRATEGIES.items()}
+        todo = [s for s in book["signal"].values() if s["origin"] == AUTO and not s["late"] and f"{s['id']}@{measure.METHOD}" not in book["check"] and s["version"] == version[s["strategy"]] and date.fromisoformat(s["day"]) < newest]
+        days = [d for d, scan in book["scan"].items() if not scan["late"] and f"{d}@{measure.METHOD}" not in book["day_check"] and date.fromisoformat(d) <= newest]
+        if not (todo or days) or self.state.get("confirmed_to") == newest.isoformat():
+            return
+        official = self.feed.official()
+        past, place = official.history, {d.date().isoformat(): k for k, d in enumerate(official.history.days)}
+
+        def covered(first: str, last: int) -> bool:
+            """NSE's files hold every session from the first day to the last one, and the corporate actions up to it."""
+            if first not in place or last >= len(past.days) or official.actions_to is None or official.actions_to < past.days[last].date():
+                return False
+            day, end = date.fromisoformat(first), past.days[last].date()
+            while day < end:  # special sessions, such as Diwali's, may be on file without being in the calendar
+                day += timedelta(days=1)
+                if clock.is_session(day) and day.isoformat() not in place:
+                    return False
+            return True
+
+        for day in days:
+            recorded = [s for s in book["signal"].values() if s["day"] == day and s["origin"] == AUTO]
+            if not covered(day, place.get(day, len(place))) or any(s["version"] != version[s["strategy"]] for s in recorded):
+                continue
+            stamp, mine = past.days[place[day]], {(s["strategy"], official.company(s["symbol"], past.days[place[day]])) for s in recorded}
+            theirs = {(p["strategy"], p["symbol"]) for p in rules.on_day(past.found, stamp)}
+            names = official.symbols.loc[[stamp]].set_index("company")["symbol"]
+            self.ledger.add("day_check", f"{day}@{measure.METHOD}", {"day": day, "official": len(theirs), "both": len(mine & theirs), "only_recorded": len(mine - theirs),
+                                                                     "not_recorded": sorted(f"{s}:{names.get(c, c)}" for s, c in theirs - mine)}, now)
+        waiting = False
+        for signal in todo:
+            if not covered(signal["day"], place.get(signal["day"], len(place)) + 1 + signal["hold"]):
+                continue
+            found = self._check_signal(signal, official, place[signal["day"]])
+            if found is None:
+                waiting = True
+                continue
+            self.ledger.add("check", f"{signal['id']}@{measure.METHOD}", {"signal": signal["id"], "method": measure.METHOD, "nse_to": newest.isoformat(), **found}, now)
+        self.state["confirmed_to"] = newest.isoformat()
+        if waiting:
+            logger.info("Some signals still wait for a day on which they could be sold")
+
+    @staticmethod
+    def _check_signal(signal: dict, official, day: int) -> dict | None:
+        past, company = official.history, official.company(signal["symbol"], official.history.days[day])
+        no = lambda text, **more: {"standing": "exploratory", "text": text, **more}  # noqa: E731
+        if company is None:
+            return no("Not among NSE's most traded shares that day")
+        i = past.column[company]
+        unit, close = past.unit(day, i), past.raw["close"][day, i]
+        if not math.isfinite(close):
+            return no("NSE has no price for the signal day")
+        close, seen = close / unit, {"close": round(close / unit, 4)}
+        if abs(close / signal["close"] - 1) > MOST_DIFFERENT:
+            return no("NSE's close is more than 1% from the price used", **seen)
+        if not past.found[signal["strategy"]]["hit"].iat[day, i]:
+            return no("NSE's prices give no signal", **seen)
+        level = lambda name: None if signal.get(name) is None else signal[name] * unit  # noqa: E731
+        what, result = past.play(i, day, level("stop"), level("target"), level("limit"), signal["hold"])
+        if what in ("still open", "too recent"):
+            return None
+        if what == "not bought":
+            return {"standing": "not bought", "text": result["reason"], **seen}
+        if what != "trade":
+            return no("A demerger or unclear split makes the result unusable", **seen)
+        result |= {k: result[k] / unit for k in ("entry", "price", "dividends")}
+        if result["ahead"] is None:
+            return no("Too few shares to compare with", **seen)
+        return {"standing": "confirmed", "text": "NSE's prices confirm it", **seen, "result": {k: round(v, 6) if isinstance(v, float) else v for k, v in result.items()}}
 
     def _exit(self, signal: dict, entry: dict, end: dict, bars: pd.DataFrame, panel: Panel, scale: float) -> dict:
         day, price, paid = bars.index[end["row"]], end["price"] / scale, end["dividends"] / scale
         result = simulate.percent_result(entry["price"], price, paid, day.date())
         risk = 1 - signal["stop"] / entry["price"] if signal.get("stop") else None
-        market = self._market(panel, bars.index[0], day, end["at_open"])
+        if self._past is None or self._past[0] is not panel:
+            self._past = (panel, History(panel.prices))
+        past = self._past[1]
+        made = panel.days.searchsorted(pd.Timestamp(signal["day"]), side="right") - 1
+        market = past.market(made, panel.days.get_loc(bars.index[0]), panel.days.get_loc(day), end["at_open"])["market"]
         row = {"price": round(price, 4), "day": day.date().isoformat(), "reason": end["reason"], "sessions": end["sessions"], "dividends": round(paid, 4),
                "gross": round(result["gross"], 6), "costs": round(result["costs"], 6), "net": round(result["net"], 6), "r": round(result["net"] / risk, 4) if risk else None,
                "market": None if market is None else round(market, 6), "worst": round(end["worst"], 6), "best": round(end["best"], 6),
@@ -477,6 +560,9 @@ class Desk:
                                                                                "best": at["best"], "dividends": at["dividends"] / scale}
                     if s["quantity"]:
                         row["money"] = simulate.money_result(s["quantity"], entry["price"], row["price"], at["dividends"] / scale, closes.index[-1].date())
+            row["doubtful"], check = bool(end and end.get("doubtful")), book["check"].get(f"{key}@{measure.METHOD}")
+            row["check"] = {k: v for k, v in check.items() if k != "_at"} if check else None
+            row["standing"] = None if s["origin"] != AUTO else "missed" if s["late"] else check["standing"] if check else "provisional"
             row["equal"] = {k: row[k] for k in ("gross", "net", "costs", "r")}
             if row["money"]:  # a real size also pays the flat demat fee, so the percentage must match the rupees
                 spent = row["money"]["invested"]
@@ -506,19 +592,31 @@ class Desk:
                 "assessments": [{**a, "_at": None, "at": a["_at"].isoformat()} for a in book["assessment"].values() if a["signal"] == key]}
 
     def finished(self, rows: list[dict]) -> list[dict]:
-        """Trades that count as evidence: recorded in time and ended. Each counts the same, without the fee that depends on its size."""
-        return [{**r, **r["equal"], "reason": r["exit_reason"], "month": r["enter_on"][:7]} for r in rows if r["status"] == "closed" and r["trade"] != "missed"]
+        """Ended trades at the prices of the day, before any check. They show how it goes but prove nothing. Each counts the same, without the fee that depends on its size."""
+        return [{**r, **r["equal"], "reason": r["exit_reason"], "month": r["enter_on"][:7]} for r in rows if r["status"] == "closed" and r["trade"] != "missed" and not r["doubtful"]]
+
+    def evidence(self, rows: list[dict]) -> list[dict]:
+        """Signals that NSE's files confirmed, with the result at NSE's prices. Only these can count for a rule."""
+        return [{**r["check"]["result"], "reason": simulate.REASONS[r["check"]["result"]["reason"]], "assessment": r["assessment"], "strategy": r["strategy"], "version": r["version"]}
+                for r in rows if r["check"] and r["check"]["standing"] == "confirmed"]
 
     def summary(self, benchmark: list | None = None) -> dict:
         """Everything the workspace needs in one answer."""
         book, panel, now = self.ledger.read(), self.feed.loaded, self.now().astimezone(IST)
         rows = self.rows(panel)
-        finished = self.finished(rows)
-        automatic = [r for r in finished if r["origin"] == AUTO]
-        kinds = {}
-        for name, rule in rules.STRATEGIES.items():
-            mine = measure.summarise([r for r in automatic if r["strategy"] == name])
-            kinds[name] = {"rule": rules.definition(rule), "forward": mine, "gate": measure.gate(mine), "signals": sum(r["strategy"] == name for r in rows)}
+        ended, proof = [r for r in self.finished(rows) if r["origin"] == AUTO], self.evidence(rows)
+
+        def one(name: str, version: int) -> dict:
+            """One version of one rule. Versions never share a figure."""
+            mine = lambda found: [r for r in found if (r["strategy"], r["version"]) == (name, version)]  # noqa: E731
+            checked = measure.summarise(mine(proof))
+            return {"forward": measure.summarise(mine(ended)), "checked": checked, "gate": measure.gate(checked), "signals": len(mine(rows)),
+                    "standings": dict(Counter(r["standing"] for r in mine(rows)))}
+        kinds = {name: {"rule": rules.definition(rule), **one(name, rule.version)} for name, rule in rules.STRATEGIES.items()}
+        used = sorted({(r["strategy"], r["version"]) for r in rows if r["origin"] == AUTO})
+        current = {(name, rule.version) for name, rule in rules.STRATEGIES.items()}
+        now_used = [r for r in ended if (r["strategy"], r["version"]) in current]
+        earlier = [{"strategy": s, "version": v, **one(s, v)} for s, v in used if (s, v) not in current]
         accounts = {}
         for origin in (AUTO, MANUAL):
             line = self.curve(origin, panel)
@@ -532,11 +630,18 @@ class Desk:
         scans = [{"day": k, **{x: v for x, v in s.items() if x != "_at"}, "at": s["_at"].isoformat()} for k, s in sorted(book["scan"].items(), reverse=True)]
         briefs = [{**{x: v for x, v in b.items() if x != "_at"}, "at": b["_at"].isoformat()} for b in book["brief"].values()]
         since = scans[-1]["day"] if scans else None
-        return {"now": now.isoformat(), "rows": rows, "strategies": kinds, "accounts": accounts, "scans": scans[:60], "since": since, "state": {k: self.state.get(k) for k in ("running", "last_try", "problem")},
-                "integrity": self.ledger.integrity(), "finished": measure.summarise(automatic), "claude": {**claude.state(self.config.get("claude") or {}), "waiting": len(self.waiting()), "score": claude.score(finished)},
+        return {"now": now.isoformat(), "rows": rows, "strategies": kinds, "earlier": earlier, "accounts": accounts, "scans": scans[:60], "since": since, "state": {k: self.state.get(k) for k in ("running", "last_try", "problem")},
+                "integrity": self.ledger.integrity(), "finished": measure.summarise(now_used), "claude": {**claude.state(self.config.get("claude") or {}), "waiting": len(self.waiting()), "score": claude.score([r for r in proof if (r["strategy"], r["version"]) in current])},
                 "brief": max(briefs, key=lambda b: b["at"]) if briefs else None, "gate": measure.GATE, "limits": self.limits, "next_scan": self.next_scan(now).isoformat(),
                 "benchmark": [p for p in benchmark or [] if since and p[0] >= since], "slippage": simulate.SLIPPAGE, "risk_percent": RISK,
-                "prices_to": panel.days[-1].date().isoformat() if panel is not None else None, "estimated": bool(panel is not None and panel.days[-1] in panel.estimated)}
+                "prices_to": panel.days[-1].date().isoformat() if panel is not None else None, "official_to": self.official_to(), "day_checks": [{k: v for k, v in c.items() if k != "_at"} for c in book["day_check"].values()],
+                "estimated": bool(panel is not None and panel.days[-1] in panel.estimated)}
+
+    def official_to(self) -> str | None:
+        try:
+            return self.feed.official_to().isoformat()
+        except NoData:
+            return None
 
     def claude_state(self) -> dict:
         return claude.state(self.config.get("claude") or {})

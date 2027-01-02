@@ -17,23 +17,58 @@ The app must be open for this. If it is closed overnight, the signals it finds l
 ## What keeps it honest
 
 - The record is a hash chain. A changed or deleted line shows on every page as an alert, and scanning stops.
-- A rule can't change without a new version number, so results of different rules never mix.
+- A rule can't change without a new version number, and each version has its own results and pass mark. The record also keeps a fingerprint of the calculations. After a silent edit, scanning stops.
 - Results include India's delivery charges and taxes, 0.15% slippage each way and the demat fee.
-- Results are compared with the average of the studied shares over the same days.
+- Results are compared with the average of the 500 most traded shares on the signal day, over the same days. Both sides include dividends.
 - Fewer than 30 finished signals show no averages.
 - A share with an unexplained move above 25% in the past year gets no paper money, because the files may miss a split or demerger.
+
+## What counts as evidence
+
+Prices on the day are provisional. Yahoo is unofficial, and its last close is often an estimate. So every automatic signal has a standing:
+
+| Standing | Meaning | Counts for the rule |
+|---|---|---|
+| Provisional | Not checked yet | No |
+| Confirmed | NSE's own files give the same signal, with a close within 1% of the one used | Yes, with the result at NSE's prices |
+| Exploratory | NSE's files don't confirm it, or a demerger makes the result unusable | No |
+| Not bought | At NSE's prices it couldn't have been bought | No |
+| Too late | Found after the market had opened | No |
+
+The check runs by itself once `data/research/nse` and `data/research/nse_actions` cover the signal's whole time limit without a gap. TradeVex never downloads these files, because NSE's terms don't allow it without permission. Until you add them by an allowed way, nothing counts. Signals can be checked months later, so nothing is lost by waiting.
+
+The result of the day is never edited. The check is a new line in the record, written once. The paper account keeps the prices of the day.
+
+Before a person may even consider trusting a rule, one version of it needs all of these:
+
+- 100 confirmed signals, each with a fair comparison
+- 12 different months among them
+- at most 25% of them from one month
+- an average above the average share after costs, with t above 3
+
+The first version of this mark counted signals without a comparison, and one lucky month could pass it. It was tightened on 2 January 2027, before any signal had ended. Looking every month for five years still gives a rule without skill about a 2.5% chance to pass once. That is why passing only allows a review.
 
 ## Did the rules work before?
 
 `research/signal_replay.py` ran them on 2013-2026. None passed. The mark, set before the run, was to beat the average share after costs with t above 3, both before and after 2020.
 
-| Rule | Signals | Against the average share | t |
-|---|---|---|---|
-| Uptrend pullback | 17,868 | -0.15% | -1.8 |
-| 52-week breakout | 5,491 | -0.18% | -1.2 |
-| Momentum leaders | 4,924 | +0.61% | 2.0 |
+| Rule | Signals | Against the average share | t | Run 1, with errors |
+|---|---|---|---|---|
+| Uptrend pullback | 17,745 | -0.18% | -2.2 | -0.15%, t -1.8 |
+| 52-week breakout | 5,499 | -0.26% | -1.7 | -0.18%, t -1.2 |
+| Momentum leaders | 4,942 | +0.44% | 1.4 | +0.61%, t 2.0 |
 
-So they run as an experiment. Before a person may even consider trusting one, new signals must reach 100 finished trades in 12 different months, ahead of the average share with t above 3. The app never turns a rule into a recommendation by itself.
+So they run as an experiment. The app never turns a rule into a recommendation by itself.
+
+These are the results of run 2. Run 1 had these errors, which are now corrected. The rules and the pass mark didn't change.
+
+- The average share earned no dividends, but the trades did. That favoured the rules.
+- The ₹20 minimum was judged in today's shares, so a later split hid old signals that were really allowed (63 companies, 1% of the days).
+- Shares with a demerger stayed in the average as if they had crashed, which favoured the rules.
+- Shares under restricted trading were included, although the daily scan leaves them out.
+- At the end of the data, trades that ended quickly counted while slower ones didn't.
+
+Run 2 also ignores a stated dividend above 20% of the price unless the price really fell. The files have no such case among the studied shares, so this changed nothing.
 
 Left out on purpose:
 

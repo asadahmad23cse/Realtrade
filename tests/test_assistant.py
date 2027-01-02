@@ -118,7 +118,7 @@ class AssistantTests(TerminalCase):
         _, answers = self.call(*TOOLS.items())
         found = {name: json.loads(a.content[0].text) for name, a in zip(TOOLS, answers)}
         self.assertFalse(found["app_health"]["live_trading"])
-        self.assertEqual((found["research_summary"]["trials"], found["research_summary"]["plans"]), (93, 2))
+        self.assertEqual((found["research_summary"]["trials"], found["research_summary"]["plans"]), (96, 3))
         self.assertEqual(found["study_trials"]["rows"][0]["params"]["rule"], "broad_equal_weight")
         self.assertEqual(found["experiment_status"]["state"], "not registered")
         self.assertEqual({name: a.get("withheld_fields", []) for name, a in found.items()}, {name: [] for name in TOOLS})

@@ -15,8 +15,9 @@ import numpy as np
 import pandas as pd
 
 from src.dashboard.terminal import clock
-from src.dashboard.terminal.nse import NoData, Nse
+from src.dashboard.terminal.nse import RESTRICTED, NoData, Nse
 from src.dashboard.terminal.yahoo import Yahoo
+from src.experiment.nse_calendar import CALENDAR
 from src.experiment.results_drift import DESIGN
 
 PRICES = ("open", "high", "low", "close")
@@ -26,7 +27,7 @@ COVERAGE = 0.9  # a day counts once this share of the companies has prices
 
 @dataclass
 class Panel:
-    prices: dict[str, pd.DataFrame]             # open, high, low, close, volume, turnover, dividend, suspect: days by share, in today's shares
+    prices: dict[str, pd.DataFrame]             # open, high, low, close, volume, turnover, dividend, suspect, unit, restricted: days by share, in today's shares
     estimated: set[pd.Timestamp] = field(default_factory=set)  # days whose closes are estimates
     nse_to: date | None = None
     problem: str | None = None
@@ -47,17 +48,37 @@ class Panel:
 
 
 def wide(frame: pd.DataFrame, names: dict | None = None) -> dict[str, pd.DataFrame]:
-    """One table per figure from the prepared NSE rows. Dividends are restated in today's shares, as prices are."""
-    frame = frame.assign(dividend=frame["dividend"] * frame["split"].iloc[::-1].groupby(frame["company"].iloc[::-1]).cumprod().iloc[::-1] / frame["split"],
-                         suspect=frame["suspect"].astype(float))
+    """
+    One table per figure from the prepared NSE rows. Dividends are restated in today's shares, as prices are.
+
+    `unit` is today's price divided by the printed one. A stated dividend above 20% of the price is usually a misread
+    line, so it counts only if the price really fell by about that much.
+    """
+    unit = frame["split"].iloc[::-1].groupby(frame["company"].iloc[::-1]).cumprod().iloc[::-1] / frame["split"]
+    paid, before = frame["dividend"] * unit, frame.groupby("company")["close"].shift(1)
+    real = (paid < 0.2 * before) | (((frame["open"] + paid) / before - 1).abs() < 0.15)
+    frame = frame.assign(dividend=paid.where(real, 0.0), suspect=frame["suspect"].astype(float), unit=unit, restricted=frame["series"].isin(RESTRICTED).astype(float))
     good = (frame[list(PRICES)] > 0).all(axis=1)
-    out = {name: frame[good].pivot(columns="company", values=name) for name in (*PRICES, "volume", "turnover", "dividend", "suspect")}
+    out = {name: frame[good].pivot(columns="company", values=name) for name in (*PRICES, "volume", "turnover", "dividend", "suspect", "unit", "restricted")}
     return {name: table.rename(columns=names) for name, table in out.items()} if names else out
 
 
 def most_traded(turnover: pd.DataFrame, size: int) -> pd.DataFrame:
     """True where a share was among the most traded, judged by days up to then."""
     return turnover.fillna(0.0).rolling(DESIGN["turnover_sessions"]).median().rank(axis=1, ascending=False, method="first") <= size
+
+
+@dataclass
+class Official:
+    """NSE's own files only, for checking a signal once they cover it."""
+    history: object
+    symbols: pd.DataFrame       # the company behind each symbol, by day
+    actions_to: date | None     # the newest ex-date on file: later dividends and splits can't be known
+
+    def company(self, symbol: str, day: pd.Timestamp) -> str | None:
+        rows = self.symbols.loc[[day]]
+        found = rows["company"][(rows["symbol"] == symbol).to_numpy()]
+        return found.iloc[0] if len(found) and found.iloc[0] in self.history.column else None
 
 
 class Feed:
@@ -72,6 +93,18 @@ class Feed:
 
     def table(self) -> pd.DataFrame:
         return self.nse.load()["table"]
+
+    def official_to(self) -> date:
+        return self.nse.load()["date"]
+
+    def official(self) -> Official:
+        from src.desk.history import History
+        loaded = self.nse.load()
+        frame, actions = loaded["frame"], loaded["actions"]
+        extra = [d for d in frame.index.unique() if CALENDAR.covers(d.date()) and not CALENDAR.is_session(d.date())]
+        frame = frame[~frame.index.isin(extra)]  # the scan doesn't trade in special sessions either
+        ever = most_traded(frame.pivot(columns="company", values="turnover"), DESIGN["universe_size"]).any()
+        return Official(History(wide(frame[frame["company"].isin(ever.index[ever])])), frame[["symbol", "company"]], actions["ex_date"].max().date() if len(actions) else None)
 
     def load(self, through: date, extra: set[str] = frozenset(), again: bool = False) -> Panel:
         """Prices up to a finished session, for the studied shares and any others that are held."""
@@ -106,12 +139,14 @@ class Feed:
         days = [d for d in newer["close"].index if d > last and clock.is_session(d.date())]
         for name, table in prices.items():
             old = table
-            if name in (*PRICES, "dividend"):
+            if name in (*PRICES, "dividend", "unit"):
                 old = table * scale.reindex(table.columns).fillna(1.0)
             elif name == "volume":
                 old = table / scale.reindex(table.columns).fillna(1.0)
             if name == "turnover":
                 add = newer["close"] * newer["volume"]
+            elif name == "unit":
+                add = newer["close"] * 0.0 + 1.0
             else:
                 add = newer[name] if name in newer else newer["close"] * 0.0
             add = add.reindex(index=days, columns=table.columns)

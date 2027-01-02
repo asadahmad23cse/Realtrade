@@ -165,13 +165,13 @@ def ask(prompt: str, schema: dict, searches: int = 12) -> tuple[str, str]:
 
 
 def score(rows: list[dict]) -> list[dict]:
-    """How finished signals did by Claude's stance before they were bought. Shown as counts until there are enough."""
+    """How confirmed signals did by Claude's stance before they were bought. Shown as counts until enough have a fair comparison."""
     from src.desk import measure
     out = []
     for stance in STANCES:
         mine = [r for r in rows if r.get("assessment") and r["assessment"]["stance"] == stance]
         found = measure.summarise(mine)
-        out.append({"stance": stance, "count": found["count"], "enough": found["enough"], "ahead": found.get("ahead") if found["enough"] else None, "rate": found.get("rate") if found["enough"] else None})
+        out.append({"stance": stance, "count": found["count"], "enough": bool(found.get("compared_enough")), "ahead": found.get("ahead") if found.get("compared_enough") else None, "rate": found.get("rate") if found["enough"] else None})
     return out
 
 

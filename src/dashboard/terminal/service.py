@@ -15,6 +15,7 @@ from src.dashboard import experiment_status
 from src.dashboard.terminal import clock, quant
 from src.dashboard.terminal.nse import NoData, Nse
 from src.dashboard.terminal.yahoo import INDICES, SECTORS, Yahoo, newest
+from src.desk import measure
 from src.desk.desk import AUTO, Desk
 from src.desk.ledger import PATH as LEDGER, Ledger
 from src.desk.prices import Feed
@@ -229,6 +230,9 @@ class Terminal:
         line = self.yahoo.benchmark().get("line") or []
         found = self.desk.summary([[pd.Timestamp(t, unit="s").date().isoformat(), v] for t, v in line])
         replay = json.loads(REPLAY.read_text(encoding="utf-8")) if REPLAY.exists() else None
+        if replay:  # an old replay says nothing about a changed rule or a changed way of measuring
+            same = replay.get("method") == measure.METHOD
+            replay["strategies"] = {k: v for k, v in replay["strategies"].items() if same and k in found["strategies"] and replay["rules"][k] == found["strategies"][k]["rule"]}
         return {**found, "replay": replay, "proven": self.proven()}
 
     # ---- shares --------------------------------------------------------------------------------------------

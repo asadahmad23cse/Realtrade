@@ -28,6 +28,7 @@ import requests
 BASE = "https://nsearchives.nseindia.com/content"
 UDIFF_START = date(2024, 7, 8)  # NSE replaced the old file format on this date
 SERIES = {"EQ", "BE", "BZ"}  # BE/BZ = restricted trading, where failing companies usually end up
+TEXT = ["symbol", "isin", "series"]
 COLUMNS = ["date", "symbol", "isin", "series", "open", "high", "low", "close", "volume", "turnover"]
 CACHE = Path("data/research/nse")
 
@@ -124,7 +125,10 @@ def download_year(year: int, cache: Path = CACHE, workers: int = 5, today: date 
 
 def load(years, cache: Path = CACHE) -> pd.DataFrame:
     with ThreadPoolExecutor(4) as pool:
-        frames = pool.map(lambda y: pd.read_csv(cache / f"{y}.csv.gz", parse_dates=["date"]), years)
+        frames = list(pool.map(lambda y: pd.read_csv(cache / f"{y}.csv.gz", parse_dates=["date"], dtype=dict.fromkeys(TEXT, "category")), years))
+    for frame in frames:  # each name is stored once instead of once a day, which saves over a gigabyte on the full history
+        names = frame.columns.intersection(TEXT)
+        frame[names] = frame[names].astype("str")
     return pd.concat(frames, ignore_index=True)
 
 

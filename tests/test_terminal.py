@@ -5,6 +5,7 @@ import math
 import re
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import date
 from functools import lru_cache
 from pathlib import Path
@@ -18,6 +19,7 @@ from src.dashboard.terminal import clock, routes
 from src.dashboard.terminal.nse import NoData, Nse
 from src.dashboard.terminal.service import Terminal
 from src.dashboard.terminal.yahoo import Yahoo
+from src.desk import rules
 from src.risk.portfolio import PortfolioTracker
 from tests.test_results_drift import StoppingTests, app, drift, ist
 
@@ -145,6 +147,13 @@ class AccountTests(TerminalCase):
         for name in ("total_return_pct", "sharpe", "win_rate", "profit_factor", "max_drawdown_pct"):
             self.assertIsNone(out[name], name)
         self.assertEqual(self.terminal.risk()["limits"][-1]["state"], "unknown")
+
+    def test_an_old_replay_is_never_shown_for_a_changed_rule(self) -> None:
+        self.assertEqual(set(self.terminal.signal_desk()["replay"]["strategies"]), set(rules.STRATEGIES))
+        with patch.dict(rules.STRATEGIES, momentum=replace(rules.STRATEGIES["momentum"], hold=15, version=2)):
+            self.assertEqual(set(self.terminal.signal_desk()["replay"]["strategies"]), set(rules.STRATEGIES) - {"momentum"})
+        with patch("src.desk.measure.METHOD", 99):  # measured in another way
+            self.assertEqual(self.terminal.signal_desk()["replay"]["strategies"], {})
 
     def test_plan_keeps_to_both_limits(self) -> None:
         small = self.terminal.plan("AAA", 100_000, 100, 90, 0.2)

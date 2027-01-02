@@ -2,7 +2,8 @@
 The signal rules. Written on 2 January 2027, before any of them was run, and never tuned afterwards.
 
 All are long only: shares can't be sold short overnight in the cash market. Each signal is decided at one close and
-acted on at the next open. A change to any number needs a new VERSION; the ledger refuses a silent edit.
+acted on at the next open. A changed rule needs a new `version`, which starts its record again. The ledger keeps a
+fingerprint of the numbers and of this code, and refuses to scan after a silent edit.
 
 Two rules are left out on purpose:
 - The quant terminal's BUY signal, because it failed its market test.
@@ -11,12 +12,14 @@ Two rules are left out on purpose:
 
 from __future__ import annotations
 
+import ast
+import hashlib
+import inspect
 from dataclasses import asdict, dataclass
 
 import numpy as np
 import pandas as pd
 
-VERSION = 1
 SIZE, LOWEST_PRICE, HISTORY = 500, 20.0, 252  # most traded shares, rupees, sessions
 MOMENTUM_TOP = 30
 
@@ -32,6 +35,7 @@ class Strategy:
     hold: int                   # sessions, then sold at the next open
     chase_atr: float            # not bought if it opens further than this above the signal's close
     weakness: str
+    version: int = 1
 
 
 STRATEGIES = {s.id: s for s in (
@@ -49,7 +53,12 @@ STRATEGIES = {s.id: s for s in (
 
 def definition(strategy: Strategy) -> dict:
     """What the ledger keeps, so the numbers can't change without a new version."""
-    return {**asdict(strategy), "conditions": list(strategy.conditions), "version": VERSION, "universe": [SIZE, LOWEST_PRICE, HISTORY]}
+    return {**asdict(strategy), "conditions": list(strategy.conditions), "universe": [SIZE, LOWEST_PRICE, HISTORY]}
+
+
+def code() -> str:
+    """Fingerprint of the calculations, without comments and layout. All rules share them, so a change needs a new version of each."""
+    return hashlib.sha256("\n".join(ast.unparse(ast.parse(inspect.getsource(f))) for f in (wilder, average_true_range, find, paise, on_day)).encode()).hexdigest()
 
 
 def wilder(frame: pd.DataFrame, n: int) -> pd.DataFrame:
@@ -66,7 +75,8 @@ def find(prices: dict[str, pd.DataFrame], eligible: pd.DataFrame, month_end: pd.
     """
     Every signal on every day. Each value uses only prices up to that day's close.
 
-    prices: open, high, low, close and volume, days by share, in one share unit. Returns for each strategy the days and
+    prices: open, high, low, close and volume, days by share, in one share unit. `unit`, if given, is that price divided by
+    the one printed on the day: a later split must not push an old price under the lowest allowed. Returns for each strategy the days and
     shares that signal (`hit`), the order of preference on a day (`order`, lowest first) and the measured evidence.
     """
     close, volume = prices["close"], prices["volume"]
@@ -75,8 +85,9 @@ def find(prices: dict[str, pd.DataFrame], eligible: pd.DataFrame, month_end: pd.
     mean = lambda n: filled.rolling(n, min_periods=some(n)).mean()  # noqa: E731
     change = close / filled.shift(1) - 1
     long, middle = mean(200), mean(50)
+    printed = close / prices["unit"] if "unit" in prices else close
     atr = average_true_range(prices["high"], prices["low"], close)
-    ok = eligible & close.notna() & (close >= LOWEST_PRICE) & (close.notna().rolling(HISTORY + 1, min_periods=1).sum() >= some(HISTORY)) & (atr > 0)
+    ok = eligible & close.notna() & (printed >= LOWEST_PRICE) & (close.notna().rolling(HISTORY + 1, min_periods=1).sum() >= some(HISTORY)) & (atr > 0)
 
     top = filled.shift(1).rolling(HISTORY, min_periods=some(HISTORY)).max()
     new_high = close > top
@@ -106,6 +117,11 @@ def find(prices: dict[str, pd.DataFrame], eligible: pd.DataFrame, month_end: pd.
     }
 
 
+def paise(value: float) -> float:
+    """Prices as quoted. Old prices of shares that split often are tiny in today's shares, so those keep more places."""
+    return round(value, 2 if value >= LOWEST_PRICE else 6)
+
+
 def on_day(found: dict, day: pd.Timestamp) -> list[dict]:
     """The signals of one day, best first within each strategy, with their price plan."""
     out = []
@@ -116,7 +132,7 @@ def on_day(found: dict, day: pd.Timestamp) -> list[dict]:
             stop = close - rule.stop_atr * atr
             if stop <= 0:
                 continue
-            out.append({"symbol": symbol, "strategy": name, "version": VERSION, "place": place, "close": round(close, 2), "atr": round(atr, 4), "stop": round(stop, 2),
-                        "target": round(close + rule.target_atr * atr, 2) if rule.target_atr else None, "limit": round(close + rule.chase_atr * atr, 2), "hold": rule.hold,
+            out.append({"symbol": symbol, "strategy": name, "version": rule.version, "place": place, "close": paise(close), "atr": round(atr, 6 if close < LOWEST_PRICE else 4), "stop": paise(stop),
+                        "target": paise(close + rule.target_atr * atr) if rule.target_atr else None, "limit": paise(close + rule.chase_atr * atr), "hold": rule.hold,
                         "evidence": [[label, round(float(table.at[day, symbol]), 4), unit] for label, table, unit in found[name]["evidence"]]})
     return out

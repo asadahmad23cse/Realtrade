@@ -15,7 +15,8 @@ from pathlib import Path
 from src.experiment.journal import Journal, JournalError
 
 PATH = Path("data/signal_ledger.db")
-KINDS = ("account", "rules", "scan", "signal", "entry", "close_request", "exit", "assessment", "brief")
+KINDS = ("account", "rules", "scan", "signal", "entry", "close_request", "exit", "assessment", "brief",
+         "method", "code", "check", "day_check")  # how results are judged, each rule's fingerprint, and the checks against NSE's files
 
 
 class Ledger:

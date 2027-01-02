@@ -88,7 +88,7 @@ def btc_walk_forward(rows: list[dict], everything: list[dict]) -> tuple[str, str
 
 
 def signal_replay(rows: list[dict], everything: list[dict]) -> tuple[str, str, bool]:
-    """These years were used before, so even a rule that does well here is only a pattern."""
+    """These years were used before, so even a rule that does well here is only a pattern. Each rule counts by its newest run."""
     final = {r["params"]["rule"]: r["metrics"] for r in rows if r["note"] == "final"}
     if not final:
         return "unfinished", "No final result.", False

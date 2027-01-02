@@ -28,7 +28,7 @@ class VerdictTests(unittest.TestCase):
     def test_plans_and_repeats_are_not_trials(self) -> None:
         out = verdicts.summary(ROWS)
         self.assertEqual(out["records"], out["plans"] + out["trials"] + out["repeats"])
-        self.assertEqual((out["plans"], out["trials"], out["repeats"], out["passed"]), (2, 93, 19, []))
+        self.assertEqual((out["plans"], out["trials"], out["repeats"], out["passed"]), (3, 96, 19, []))
         plan = family(ROWS, "india_selection_plan")
         self.assertEqual((plan["state"], plan["trials"]), ("plan", 0))
 
