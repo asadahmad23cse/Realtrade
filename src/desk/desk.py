@@ -30,12 +30,14 @@ from src.desk import claude, measure, rules, simulate
 from src.desk.history import History
 from src.desk.ledger import Ledger
 from src.desk.prices import MOST_DIFFERENT, Feed, Panel, first_open
+from src.desk.watch import Watch
 
 logger = logging.getLogger(__name__)
 
 READY = time(18, 0)          # when the day's prices are expected to be final
 OPENS = time(9, 15)
 RISK = 0.5                   # percent of the account lost if the stop holds
+WAIT = 5                     # sessions to wait for a missing price before the day counts as one without trading
 JUMP = 0.25                  # a daily move this large is usually a missing split or demerger
 AUTO, MANUAL = "auto", "manual"
 
@@ -67,13 +69,15 @@ def plain(reason: str) -> str:
     """The risk engine's reason in everyday words."""
     for start, text in (("Max open positions", "All position places are taken"), ("Class exposure", "Would pass the limit for all Indian shares together"),
                         ("Correlation", "Moves too closely with a share already held"), ("Asset already", "This share is already held"),
-                        ("Daily drawdown", "The day's loss limit was reached"), ("Portfolio VaR", "Would make a likely bad day too large"), ("Portfolio CVaR", "Would make the worst days too large")):
+                        ("Daily drawdown", "The day's loss limit was reached"), ("Total drawdown", "The total-loss stop is on until you review it"), ("Portfolio VaR", "Would make a likely bad day too large"), ("Portfolio CVaR", "Would make the worst days too large")):
         if reason.startswith(start):
             return text
     return reason
 
 
 class Desk:
+    LATE = "The signal scan isn't complete"
+
     def __init__(self, feed: Feed, ledger: Ledger | None = None, config: dict | None = None, now=None, names=None):
         self.feed, self.ledger, self.config = feed, ledger or Ledger(), config or {}
         self.now = now or (lambda: datetime.now(IST))
@@ -93,6 +97,9 @@ class Desk:
         book = self.ledger.read()
         if "start" not in book["account"]:
             self.ledger.add("account", "start", {"capital": self.capital(), "risk_percent": RISK, "limits": self.limits, "gate": measure.GATE}, now)
+        latest = max(self.ledger.read()["account"].values(), key=lambda row: row["_at"])
+        if latest["limits"] != self.limits:  # every change of a limit stays visible
+            self.ledger.add("account", f"limits:{now.isoformat(timespec='seconds')}", {"limits": self.limits}, now)
         self.ledger.add("method", str(measure.METHOD), {"gate": measure.GATE, "compared_with": "the average of the 500 most traded shares on the signal day, with dividends",
                                                         "counts": "signals recorded in time that NSE's files confirm, after their whole time limit"}, now)
         for rule in rules.STRATEGIES.values():
@@ -201,9 +208,14 @@ class Desk:
             if bars.empty or bars.index[0].date() != first:
                 continue
             scale, entry = self._scale(signal, panel), book["entry"].get(signal["id"])
+            holes, waits = self._holes(bars, panel, through)
             level = lambda name, scale=scale, signal=signal: None if signal.get(name) is None else signal[name] * scale  # noqa: E731
             if entry is None:
+                if waits[0]:  # the price may still come, so nothing is decided yet
+                    continue
                 price, why = simulate.enter(bars.iloc[0].to_numpy(), level("stop") or 0.0, level("limit"))
+                if holes[0]:
+                    why = f"No price came within {WAIT} sessions"
                 entry = {"price": None if price is None else round(price / scale, 4), "day": first.isoformat(), "reason": why}
                 self.ledger.add("entry", signal["id"], entry, now)
             if entry["price"] is None:
@@ -211,9 +223,55 @@ class Desk:
             asked = book["close_request"].get(signal["id"])
             leave = None if asked is None else int((bars.index < pd.Timestamp(asked["sell_on"])).sum())
             end = simulate.follow(bars.to_numpy(), entry["price"] * scale, level("stop"), level("target"), signal["hold"], leave)
-            if end["closed"]:
-                self.ledger.add("exit", signal["id"], self._exit(signal, entry, end, bars, panel, scale), now)
+            if end["closed"] and not waits[:end["row"]].any():  # the stop may have been reached on a missing day
+                row, missing = self._exit(signal, entry, end, bars, panel, scale), int(holes[:end["row"]].sum())
+                self.ledger.add("exit", signal["id"], row | ({"doubtful": True, "missing": missing} if missing else {}), now)
         self.state["settled"] = through.isoformat()
+
+    @staticmethod
+    def _holes(bars: pd.DataFrame, panel: Panel, through: date) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Days on which the price source gave nothing, and those of them whose price may still come.
+
+        NSE's files list every trade, so a day missing there had none. Yahoo's gaps prove nothing.
+        """
+        holes = ~np.isfinite(bars[["open", "high", "low"]].to_numpy(float)).all(axis=1)
+        holes &= np.array([panel.nse_to is None or d.date() > panel.nse_to for d in bars.index])
+        return holes, holes & np.array([clock.sessions_between(d.date(), through) < WAIT for d in bars.index])
+
+    def unpriced(self, panel: Panel | None) -> list[dict]:
+        """Accepted trades without a price on the newest day. Their stop can't be watched."""
+        if panel is None:
+            return []
+        book, last, out = self.ledger.read(), panel.days[-1], []
+        for key, signal in book["signal"].items():
+            if signal["decision"] != "accepted" or not self._alive(signal, book) or pd.Timestamp(signal["enter_on"]) > last:
+                continue
+            closes = panel.prices["close"].get(signal["symbol"], pd.Series(dtype=float)).dropna()
+            if key not in book["entry"] or closes.empty or closes.index[-1] < last:
+                out.append({"symbol": signal["symbol"], "bought": key in book["entry"], "since": closes.index[-1].date().isoformat() if len(closes) else None})
+        return out
+
+    def alerts(self) -> list[dict]:
+        """What a person should know about now. The page and the Windows notifications both use this."""
+        record, found = self.integrity(), []
+        add = lambda level, text, detail: found.append({"level": level, "text": text, "detail": detail, "page": "signals"})  # noqa: E731
+        if record["state"] == "problem":
+            add("critical", "The signal record was changed", record["text"])
+            return found
+        if self.state["problem"]:
+            add("warning", self.LATE, self.state["problem"])
+        if self.state.get("backup_problem"):
+            add("critical", "The signal record wasn't backed up", self.state["backup_problem"])
+        panel = self.feed.loaded
+        if missing := self.unpriced(panel):
+            add("critical", "No price for a paper trade", "; ".join(f"{m['symbol']}: " + (f"last price {m['since']}, its stop isn't watched" if m["bought"] else "its purchase waits for a price") for m in missing))
+        if panel is not None and "start" in self.ledger.read()["account"]:
+            most = PortfolioRiskGuard(self.limits).max_total_dd_pct
+            for origin, name in ((AUTO, "automatic"), (MANUAL, "manual")):
+                if (deep := self.drop(origin, self.curve(origin, panel))) >= most:
+                    add("critical", f"Total-loss stop: {name} paper account", f"It fell {deep:.1f}% from its peak, and the limit is {most:g}%. No new purchases until you review it (docs/signals.md).")
+        return found
 
     @staticmethod
     def _scale(signal: dict, panel: Panel) -> float:
@@ -371,7 +429,19 @@ class Desk:
             closes = panel.prices["close"].get(signal["symbol"])
             last = float(closes.dropna().iloc[-1]) / self._scale(signal, panel) if closes is not None and closes.notna().any() else signal["close"]
             positions.append(self._position(signal["symbol"], signal["quantity"] * (last if entry else signal.get("limit") or signal["close"]), equity))
-        return {"equity": equity, "day": 100 * (equity / before - 1), "positions": positions, "line": line}
+        return {"equity": equity, "day": 100 * (equity / before - 1), "positions": positions, "line": line, "drop": self.drop(origin, line)}
+
+    def drop(self, origin: str, line: list[dict]) -> float:
+        """The deepest fall from the account's peak, in percent, since it began or was last reviewed. A later recovery doesn't undo it."""
+        since = max((r["day"] for r in self.ledger.read()["review"].values() if r["account"] == origin), default=None)
+        peak, deepest = None if since else self.capital(), 0.0
+        for point in line:
+            if since and point["day"] <= since:
+                peak = point["value"]
+                continue
+            peak = max(peak or point["value"], point["value"])
+            deepest = max(deepest, 100 * (1 - point["value"] / peak))
+        return deepest
 
     def _tail(self, positions: list[dict], panel: Panel) -> tuple[float, float]:
         """One-day loss, in percent of the account, that these holdings would have passed on 5% of the last year's days, and the average beyond it."""
@@ -388,7 +458,7 @@ class Desk:
         new = self._position(symbol, value, account["equity"])
         var, tail = self._tail([*account["positions"], new], panel)
         history = {p["asset"]: panel.prices["close"][p["symbol"]].ffill().pct_change().tail(60) for p in (*account["positions"], new) if p["symbol"] in panel.prices["close"]}
-        allowed, reason = PortfolioRiskGuard(self.limits).check_all(SimpleNamespace(**new), account["positions"], account["day"], var, tail, price_history=history)
+        allowed, reason = PortfolioRiskGuard(self.limits).check_all(SimpleNamespace(**new), account["positions"], account["day"], var, tail, price_history=history, total_drawdown_pct=account["drop"])
         if allowed and new["position_size_pct"] > self.limits.get("max_position_size_pct", 5.0) + 1e-6:
             return False, "Larger than one position may be"
         return allowed, "Within every limit" if allowed else plain(reason)
@@ -699,8 +769,14 @@ class Desk:
 
     def keep_running(self, every: int = 300) -> None:
         """Start the background job. It does nothing until a new session's prices are due."""
+        watch = Watch(self)
+
         def work() -> None:
             while True:
                 result = self.run()
+                try:
+                    watch.look()
+                except Exception:  # the watch must never end the daily scans
+                    logger.exception("Backup and alerts failed")
                 threading.Event().wait(every * 3 if result.get("problem") else every)
         threading.Thread(target=work, daemon=True, name="signals-desk").start()

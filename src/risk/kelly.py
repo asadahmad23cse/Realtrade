@@ -131,6 +131,7 @@ class PortfolioRiskGuard:
     def __init__(self, config: dict | None = None):
         cfg = config or {}
         self.max_daily_dd_pct = cfg.get("max_daily_drawdown_pct", 5.0)
+        self.max_total_dd_pct = cfg.get("max_total_drawdown_pct", 10.0)
         self.max_positions = cfg.get("max_open_positions", 8)
         self.corr_threshold = cfg.get("correlation_threshold", 0.7)
         self.max_indian_pct = cfg.get("max_indian_exposure_pct", 40.0)
@@ -149,6 +150,7 @@ class PortfolioRiskGuard:
         portfolio_cvar_pct: float = 0.0,
         regime: str = "SIDEWAYS",
         price_history: dict | None = None,  # {asset: pd.Series of recent closes}
+        total_drawdown_pct: float = 0.0,    # deepest loss from the account's peak since the last review
     ) -> tuple[bool, str]:
         """
         Returns (allowed: bool, reason: str).
@@ -160,6 +162,9 @@ class PortfolioRiskGuard:
         # 1. Drawdown circuit breaker
         if daily_pnl_pct <= -self.max_daily_dd_pct:
             return False, f"Daily drawdown circuit breaker: {daily_pnl_pct:.2f}%"
+
+        if total_drawdown_pct >= self.max_total_dd_pct:
+            return False, f"Total drawdown stop: {total_drawdown_pct:.2f}% below the peak"
 
         # 2. Max open positions
         if len(open_positions) >= self.max_positions:

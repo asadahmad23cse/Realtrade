@@ -32,6 +32,7 @@ class Panel:
     nse_to: date | None = None
     problem: str | None = None
     differs: list[str] = field(default_factory=list)
+    restated: list[str] = field(default_factory=list)  # left out only because Yahoo moved all its old prices by one small ratio
 
     @property
     def days(self) -> pd.DatetimeIndex:
@@ -112,7 +113,7 @@ class Feed:
         table = loaded["table"]
         listed = table[(table["turnover_rank"] <= DESIGN["universe_size"]) | table["symbol"].isin(extra)]
         key = (loaded["date"], through, tuple(sorted(listed["symbol"])))
-        if self._kept and self._kept[0] == key and not again:
+        if self._kept and self._kept[0] == key and not again and not set(extra) & set(self._kept[1].restated):
             return self._kept[1]
         frame = loaded["frame"]
         prices = wide(frame[frame["company"].isin(listed.index)], dict(zip(listed.index, listed["symbol"])))
@@ -120,22 +121,30 @@ class Feed:
         if through > loaded["date"] and clock.sessions_between(loaded["date"], through):
             start = prices["close"].index[-SHARED_DAYS].date()
             try:
-                self._extend(panel, self.yahoo.daily(list(prices["close"].columns), start, through))
+                self._extend(panel, self.yahoo.daily(list(prices["close"].columns), start, through), set(extra))
             except Exception as error:  # yfinance raises many kinds; the NSE days stay usable
                 panel.problem = f"Yahoo didn't give the newest prices ({type(error).__name__})"
         if not panel.problem:
             self._kept = (key, panel)
         return panel
 
-    def _extend(self, panel: Panel, newer: dict[str, pd.DataFrame]) -> None:
-        """Add Yahoo's later days. A split after the last NSE file shows as a constant ratio on the shared days."""
+    def _extend(self, panel: Panel, newer: dict[str, pd.DataFrame], held: set[str] = frozenset()) -> None:
+        """
+        Add Yahoo's later days. A split after the last NSE file shows as a constant ratio on the shared days.
+
+        A share whose prices differ is left out and gives no signal. A held one still needs a price for its stop: if all
+        its old prices moved by one small ratio, as after a rights issue, the new days are real prices and are kept.
+        """
         prices, last = panel.prices, pd.Timestamp(panel.nse_to)
         shared = newer["close"].index.intersection(prices["close"].index)
         ratio = newer["close"].loc[shared] / prices["close"].reindex(columns=newer["close"].columns).loc[shared]
-        scale = ratio.median()
+        scale = middle = ratio.median()
         scale = scale.where((scale - 1).abs() > 0.08, 1.0)
         off = (ratio / scale - 1).abs().max()
         panel.differs = sorted(off.index[~(off <= MOST_DIFFERENT)])
+        steady = (ratio / middle - 1).abs().max() <= MOST_DIFFERENT
+        kept = {s for s in panel.differs if s in held and steady[s]}
+        panel.restated = [s for s in panel.differs if steady[s] and s not in held]
         days = [d for d in newer["close"].index if d > last and clock.is_session(d.date())]
         for name, table in prices.items():
             old = table
@@ -150,7 +159,7 @@ class Feed:
             else:
                 add = newer[name] if name in newer else newer["close"] * 0.0
             add = add.reindex(index=days, columns=table.columns)
-            add[[s for s in panel.differs if s in add]] = np.nan
+            add[[s for s in panel.differs if s in add and s not in kept]] = np.nan
             prices[name] = pd.concat([old, add])
         panel.estimated = {d for d in days if newer["estimated"].loc[d].any()}
 

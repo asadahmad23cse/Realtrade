@@ -14,6 +14,30 @@ Refused signals are followed too, without money. Otherwise the results would onl
 
 The app must be open for this. If it is closed overnight, the signals it finds later are saved as "found too late". They get no money and don't count as evidence.
 
+## When a price is missing
+
+- **On the purchase day:** the purchase waits up to 5 sessions for the price, then ends as "not bought". If NSE's own file has no trade that day, it ends at once.
+- **While a share is held:** a sale isn't recorded past a missing day until that price comes, because the stop may have been reached then. After 5 sessions the sale is recorded, marked doubtful, and left out of the results.
+- **Restated prices:** if Yahoo moved all old prices of a held share by one small ratio, as after a rights issue, its new prices are still used. It gives no new signal.
+- A paper trade without a price raises an alert, because its stop can't be watched.
+
+## The total-loss stop
+
+New purchases stop once an account falls 10% below its highest value (`risk.max_total_drawdown_pct`). Trades already open still end by their rules. A recovery doesn't lift the stop. Only a person can, after looking at the losses:
+
+```powershell
+.venv\Scripts\python.exe -m src.desk.review auto "what I found and why I go on"
+```
+
+Use `manual` for your own account. The reason stays in the record, and losses are then counted from that day's value.
+
+## Running unattended
+
+- **Start:** `powershell -ExecutionPolicy Bypass -File scripts\install_start.ps1` registers the Windows task "TradeVex paper". It starts the app at sign-in and restarts it within 5 minutes if it stopped. The log is `data/tradevex.log`. A frozen app that still holds its address isn't noticed.
+- **Alerts:** Windows notifications, each at most once a day. Late prices are told only after 2 hours. Nothing leaves this computer.
+- **Copies:** the record is copied to `signals.backup_folders` whenever it grew, and each copy is checked. Copies are never deleted. If the record lost rows that a copy has, you get an alert and no copy is made.
+- The computer must be on, signed in and awake.
+
 ## What keeps it honest
 
 - The record is a hash chain. A changed or deleted line shows on every page as an alert, and scanning stops.
@@ -100,4 +124,5 @@ The question holds share names, rule descriptions and dates. Prices, results and
 
 - `signals.automatic`: scan after each session while the app is open.
 - `claude.automatic`, `claude.daily_calls`: the direct call.
-- `risk`: the limits for both paper accounts.
+- `signals.backup_folders`: where the record is copied. Add a folder on another disk.
+- `risk`: the limits for both paper accounts. Each change is written to the record.

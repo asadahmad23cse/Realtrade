@@ -116,11 +116,7 @@ class Terminal:
                 found.append({"level": "critical", "text": f"{source['name']}: {source['label']}", "detail": source["note"], "page": "system"})
             if source.get("error") and not source.get("last_success"):
                 found.append({"level": "warning", "text": f"{source['name']} isn't answering", "detail": source["error"]["message"], "page": "system"})
-        record = self.desk.integrity()
-        if record["state"] == "problem":
-            found.append({"level": "critical", "text": "The signal record was changed", "detail": record["text"], "page": "signals"})
-        if self.desk.state["problem"]:
-            found.append({"level": "warning", "text": "The signal scan isn't complete", "detail": self.desk.state["problem"], "page": "signals"})
+        found += self.desk.alerts()
         study = self.experiment()
         if study["state"] == "problem":
             found.append({"level": "critical", "text": "Results experiment stopped", "detail": study["message"], "page": "experiment"})
@@ -375,7 +371,8 @@ class Terminal:
                 row("Likely bad day (1 in 20)", desk["var"] if desk else None, limits.get("var_limit_pct"), "%", "The loss today's holdings would have passed on 1 day in 20 over the last year."),
                 row("Average of those bad days", desk["tail"] if desk else None, limits.get("cvar_limit_pct"), "%", "How deep the worst 5% of days went on average."),
             ],
-            "rules": [f"Shares that move together (correlation above {limits.get('correlation_threshold')}) can't both be held.",
+            "rules": [f"Total-loss stop: no new position once the account is {PortfolioRiskGuard(limits).max_total_dd_pct:g}% below its peak, until you review it. Deepest fall so far: " + (f"{desk['drop']:.1f}%." if desk else "not known yet."),
+                      f"Shares that move together (correlation above {limits.get('correlation_threshold')}) can't both be held.",
                       "A second position in the same share is refused.", "These limits come from config.yaml. This page can't change them."],
             "stop": {"engaged": not LIVE_TRADING_ENABLED, "text": "Real orders are blocked in code" if not LIVE_TRADING_ENABLED else "Real orders are possible"},
             "reconciliation": self.store.get_recent_reconciliation_events(limit=50) if self.store else [],
