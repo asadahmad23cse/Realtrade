@@ -227,14 +227,20 @@ class Terminal:
                 **quant.indicators(quant.bars_from(found["candles"]))}
 
     def signals(self, symbols: list[str]) -> dict:
-        """Only the model's latest signal, for the list of shares. None when there is too little history."""
+        """The model's latest signal and 30 closes, for the list of shares. No signal when there is too little history."""
         def one(symbol: str) -> str | None:
             try:
                 history = quant.signal_history(quant.features(quant.bars_from(self.nse.candles(symbol)), quant.MIN_SIGNAL))
             except (NoData, ValueError):
                 return None
             return None if math.isnan(history["score"].iloc[-1]) else ("SELL", "HOLD", "BUY")[int(history["side"].iloc[-1]) + 1]
-        return {"signals": {s: self._once("signal", s, None, lambda s=s: one(s)) for s in symbols}}
+        def closes(symbol: str) -> list[float]:
+            try:
+                return [bar[4] for bar in self.nse.candles(symbol)[-30:]]
+            except NoData:
+                return []
+        return {"signals": {s: self._once("signal", s, None, lambda s=s: one(s)) for s in symbols},
+                "recent": {s: self._once("recent", s, None, lambda s=s: closes(s)) for s in symbols}}
 
     def company(self, symbol: str) -> dict:
         loaded = self.nse.load()

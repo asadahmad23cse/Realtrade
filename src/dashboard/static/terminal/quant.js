@@ -1,6 +1,6 @@
 // The quant terminal's signal panel and analysis tabs. Every number comes from the server's calculations on real prices.
 import { h, price, rupees, percent, whole, lakh, change, tag, fresh, day, pairs, facts, table, segments, note, icon, empty, NONE } from './core.js';
-import { lineChart } from './chart.js';
+import { lineChart, svg } from './chart.js';
 import { askClaude } from './claude.js';
 
 export const QUANT_TABS = [['indicators', 'Indicators'], ['levels', 'Volume and levels'], ['statistics', 'Statistics'], ['backtest', 'Backtest']];
@@ -15,7 +15,7 @@ const push = (value, most) => h('div', { class: 'track' }, value ? h('i', { clas
 
 // ---- signal ----
 function record(title, r, buy) {
-  if (!r.count) return h('div', { class: 'record' }, h('b', {}, title), h('p', { class: 'soft' }, 'This signal hasn’t appeared before in the last three years.'));
+  if (!r.count) return h('div', { class: 'record' }, h('b', {}, title), h('p', { class: 'soft' }, 'This signal has no finished case in the last three years. A new one needs five sessions before it counts.'));
   return h('div', { class: 'record' }, h('div', { class: 'line' }, h('b', {}, title), h('span', { class: 'faint' }, `${r.count} times`)),
     h('div', { class: 'range', role: 'img', 'aria-label': `Right ${whole(r.rate * 100)}%. True rate likely ${whole(r.low * 100)} to ${whole(r.high * 100)}%.` }, h('i', { class: 'span', style: { left: `${r.low * 100}%`, width: `${(r.high - r.low) * 100}%` } }), h('i', { class: 'mid' }), h('i', { class: 'dot', style: { left: `${r.rate * 100}%` } })),
     pairs([[buy ? 'Price rose after' : 'Price fell after', `${r.right} of ${r.count} (${whole(r.rate * 100)}%)`], ['Likely true rate', `${whole(r.low * 100)}–${whole(r.high * 100)}%`], ['Average next week', change(r.average)], ['Any week in this share', change(r.usual)], ['Edge after costs', change(r.edge_after_costs)]]));
@@ -25,16 +25,23 @@ function marketTest(t) {
   const gap = `Across ${whole(t.companies)} traded shares, BUY signals ${t.BUY.ahead >= 0 ? 'beat' : 'trailed'} the group by ${percent(Math.abs(t.BUY.ahead), 2, false)} in the next week. Costs are ${percent(t.round_trip_cost, 2, false)}.`;
   return note(t.passed ? 'info' : 'warning', [h('b', {}, t.passed ? 'Passed its first market test. ' : 'Failed its market test. '), gap, t.passed ? ' It still needs a forward test.' : ' Don’t trade on it.']);
 }
+/** A half-circle of ticks: red for SELL, grey for HOLD, green for BUY, with a needle at the score. */
+function dial(c) {
+  const most = 1.5, half = 88, at = (v) => Math.PI * (1 - (Math.max(-most, Math.min(most, v)) + most) / (2 * most)), spot = (a, r) => [120 + r * Math.cos(a), 112 - r * Math.sin(a)], ticks = 61, score = c.score ?? 0;
+  const line = (a, from, to, color, width, opacity = 1) => { const [x1, y1] = spot(a, from), [x2, y2] = spot(a, to); return svg('line', { x1, y1, x2, y2, stroke: color, 'stroke-width': width, 'stroke-linecap': 'round', opacity }); };
+  const marks = Array.from({ length: ticks }, (_, i) => { const v = -most + (2 * most * i) / (ticks - 1), zone = v < -c.threshold ? 'SELL' : v > c.threshold ? 'BUY' : 'HOLD'; return line(at(v), half, half + (i % 10 ? 11 : 16), { SELL: '#ee5261', HOLD: '#8b919c', BUY: '#17b98b' }[zone], 2.2, zone === c.side ? 1 : 0.38); });
+  return svg('svg', { viewBox: '0 0 240 128', class: 'meter-dial', role: 'img', 'aria-label': `${c.score === null ? 'No signal' : c.side}. Score ${fixed(c.score)}. Below −${c.threshold} is SELL and above ${c.threshold} is BUY.` }, ...marks, ...(c.score === null ? [] : [line(at(score), half - 15, half + 19, '#050608', 7), line(at(score), half - 14, half + 18, '#f7dfab', 3)]),
+    svg('text', { x: 120, y: 92, class: `call ${c.side}` }, c.score === null ? 'None' : c.side), svg('text', { x: 120, y: 112 }, 'model signal'), svg('text', { x: 20, y: 127 }, 'SELL'), svg('text', { x: 220, y: 127 }, 'BUY'));
+}
 export function signalConsole(d) {
   const c = d.console, most = Math.max(1, ...c.factors.map((f) => Math.abs(f.value ?? 0))), r = d.statistics.regime, l = c.levels, quiet = c.factors.every((f) => !f.weight), state = r && r.states.reduce((a, b) => (b.chance > a.chance ? b : a));
   return [h('div', { class: 'sidebox' }, h('div', { class: 'line' }, h('h2', {}, 'Signal'), fresh(d.fresh, d.date)),
-    h('div', { class: 'line verdict' }, h('span', { class: `call ${c.side}` }, c.score === null ? 'None' : c.side), h('div', {}, h('b', {}, `Score ${fixed(c.score)}`), h('small', {}, `for ${c.days_in_state} ${c.days_in_state === 1 ? 'day' : 'days'}`))),
-    h('div', { class: 'dial', role: 'img', 'aria-label': `Score ${fixed(c.score)}. Below −${c.threshold} is SELL and above ${c.threshold} is BUY.` }, h('i', { class: 'zone' }), c.score !== null && h('i', { class: 'dot', style: { left: `${50 + (Math.max(-3, Math.min(3, c.score)) / 3) * 50}%` } })),
-    h('div', { class: 'line faint' }, h('span', {}, 'SELL'), h('span', {}, 'HOLD'), h('span', {}, 'BUY')),
+    dial(c),
+    h('div', { class: 'tiles' }, [['Score', fixed(c.score)], ['Lasted', `${c.days_in_state} ${c.days_in_state === 1 ? 'day' : 'days'}`], ['Factors used', `${c.factors.filter((f) => f.weight).length} of ${c.factors.length}`]].map(([k, v]) => h('div', {}, h('span', {}, k), h('b', {}, v)))),
     quiet && why('No factor has recently moved with the next day’s price, so the model has no view.'), marketTest(d.market_test), d.flags.map((f) => h('div', { class: 'flag' }, tag('stale', f)))),
   box('Factors', h('div', { class: 'bars' }, c.factors.flatMap((f) => [h('span', { title: f.meaning }, f.name), push(f.value, most), h('span', { class: 'num' }, fixed(f.value), h('small', { class: 'weight' }, f.weight ? `weight ${fixed(f.weight)}` : 'not used'))])), why('Each is measured against this share’s own last 60 days. A factor counts only while it has recently matched the next day’s move.')),
   box('What followed this signal before', record('After BUY', c.record.BUY, true), record('After SELL', c.record.SELL, false), why('Next five sessions, in this share, since the last three years of files. The pale band is the likely range of the true rate; the line is 50%.')),
-  box('If you bought at the close', pairs([['Entry', rupees(l.entry, 2)], ['Stop, 2 average ranges lower', l.stop > 0 ? rupees(l.stop, 2) : NONE], ['Target, 3 average ranges higher', rupees(l.target, 2)], ['Reward for each ₹1 at risk', rupees(l.reward_risk, 2)], ['Average daily range', `${rupees(l.atr, 2)} (${percent(l.atr_pct, 1, false)})`]]), why('Distances from volatility, not a forecast. A gap can skip the stop.')),
+  box('If you bought at the close', h('div', { class: 'ladder', 'aria-hidden': 'true' }, h('i', { class: 'risk' }), h('i', { class: 'gain' })), h('div', { class: 'ladder-text' }, [['Stop', l.stop > 0 ? price(l.stop) : NONE], ['Entry', price(l.entry)], ['Target', price(l.target)]].map(([k, v]) => h('span', {}, k, h('b', {}, v)))), pairs([['Reward for each ₹1 at risk', rupees(l.reward_risk, 2)], ['Average daily range', `${rupees(l.atr, 2)} (${percent(l.atr_pct, 1, false)})`]]), why('Stop is 2 average daily ranges below, target 3 above. Distances from volatility, not a forecast. A gap can skip the stop.')),
   box('Market state of this share', state ? pairs([['Now', `${state.name} (${whole(state.chance * 100)}%)`], ['Average pace in this state', `${percent(state.yearly_return, 0)} a year`], ['Volatility in this state', percent(state.volatility, 0, false)], ['Usual stay', `${whole(1 / Math.max(1 - state.stay, 0.002))} days`]]) : h('p', { class: 'soft' }, 'Not enough history to separate states.')),
   h('div', { class: 'sidebox buttons' }, h('a', { class: 'btn main', href: `#/risk/${encodeURIComponent(d.symbol)}` }, 'Plan size'), h('a', { class: 'btn', href: `#/company/${encodeURIComponent(d.symbol)}` }, 'Company page'), h('button', { class: 'btn', onclick: () => askClaude(d.symbol) }, icon('claude'), 'Ask Claude'))];
 }
@@ -63,7 +70,7 @@ function columns(rows, { size, label, title, mark, left, right }) {
 function levelsTab(d) {
   const v = d.levels, turn = { label: 'Price', num: true, cell: (r) => price(r.price) }, far = { label: 'Away', num: true, cell: (r) => percent(r.distance, 1) };
   return h('div', { class: 'columns pad' }, h('section', {}, h('h3', {}, 'Where shares changed hands'), columns(v.profile, { size: (r) => r.share, mark: v.close, title: `Busiest: ₹${price(v.busiest[0])} to ₹${price(v.busiest[1])}`, label: (r) => `₹${price(r.from)} to ₹${price(r.to)}: ${percent(r.share, 1, false)} of volume`, left: price(v.profile[0].from), right: price(v.profile.at(-1).to) }), why(`Volume by typical daily price, last ${v.sessions} sessions. The line is the latest close. Daily files don’t show who bought, so “smart money” can’t be measured.`)),
-    h('section', {}, h('h3', {}, 'Earlier turning points'), v.above.length + v.below.length ? table([{ label: 'Level', cell: (r) => `${r.distance > 0 ? 'Above' : 'Below'}, ${r.kind === 'top' ? 'a high' : 'a low'}` }, turn, far, { label: 'Day', cell: (r) => day(r.date), class: 'nowrap' }], [...v.above].reverse().concat(v.below)) : empty('No clear turning points')),
+    h('section', {}, h('h3', {}, 'Earlier turning points'), v.above.length + v.below.length ? table([{ label: 'Level', class: 'nowrap', cell: (r) => `${r.distance > 0 ? 'Above' : 'Below'}, ${r.kind === 'top' ? 'high' : 'low'}` }, turn, far, { label: 'Day', cell: (r) => day(r.date), class: 'nowrap' }], [...v.above].reverse().concat(v.below)) : empty('No clear turning points')),
     h('section', {}, h('h3', {}, 'Pivot points for the next session'), table([{ label: 'Level', cell: (r) => r.name }, turn, far], v.pivots), why('Arithmetic on the last day’s high, low and close.')));
 }
 function statisticsTab(d) {
@@ -84,7 +91,7 @@ function backtestTab(d) {
       h('section', {}, r.log.length ? table([{ label: 'Bought', cell: (t) => day(t.from), class: 'nowrap' }, { label: 'Sold', cell: (t) => (t.open ? 'Still held' : day(t.to)), class: 'nowrap' }, { label: 'In', num: true, cell: (t) => price(t.entry) }, { label: 'Out', num: true, cell: (t) => price(t.exit) }, { label: 'After costs', num: true, cell: (t) => change(t.result, 1) }], r.log) : empty('This rule never bought')));
   };
   const rows = [...b.rules, { name: 'Just holding', ...b.holding, time_held: 1 }];
-  const out = h('div', { class: 'quantfoot' }, table([{ label: 'Rule', class: 'nowrap', cell: (r) => h('b', {}, r.name) }, { label: 'Return', num: true, cell: (r) => change(r.total, 1) }, { label: 'Per year', num: true, cell: (r) => change(r.yearly, 1) }, { label: 'Sharpe', num: true, cell: (r) => fixed(r.sharpe) }, { label: 'Deepest fall', num: true, cell: (r) => percent(r.max_drawdown, 1) }, { label: 'Trades won', num: true, cell: (r) => (r.trades === undefined ? NONE : `${r.won} of ${r.trades}`) }, { label: 'Time held', num: true, cell: (r) => `${whole(r.time_held * 100)}%` }, { label: 'Against holding', cell: (r) => (r.trades === undefined ? NONE : r.t_against_holding > 3.5 ? tag('good', 'Better') : r.t_against_holding < -2 ? tag('critical', 'Worse') : tag('off', 'No clear difference')) }], rows),
+  const out = h('div', { class: 'quantfoot' }, table([{ label: 'Rule', class: 'nowrap', cell: (r) => h('b', {}, r.name) }, { label: 'Return', num: true, cell: (r) => change(r.total, 1) }, { label: 'Per year', num: true, cell: (r) => change(r.yearly, 1) }, { label: 'Sharpe', num: true, cell: (r) => fixed(r.sharpe) }, { label: 'Deepest fall', num: true, cell: (r) => percent(r.max_drawdown, 1) }, { label: 'Trades won', num: true, cell: (r) => (r.trades === undefined ? NONE : `${r.won} of ${r.trades}`) }, { label: 'Time held', num: true, cell: (r) => `${whole(r.time_held * 100)}%` }, { label: 'Vs holding', cell: (r) => (r.trades === undefined ? NONE : r.t_against_holding > 3.5 ? tag('good', 'Better') : r.t_against_holding < -2 ? tag('critical', 'Worse') : tag('off', 'Unclear')) }], rows),
     h('div', { class: 'pick-rule' }, segments(b.rules.map((r) => [r.id, r.name]), chosen, draw, 'Rule to draw'), h('span', { class: 'faint' }, 'One share over a short time proves nothing. “Better” needs t above 3.5, because over 100 rules were tried.')), body);
   draw(chosen); return out;
 }

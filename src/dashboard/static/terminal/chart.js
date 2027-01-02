@@ -1,10 +1,10 @@
 // Price chart on a canvas. Written here so the terminal needs no outside script and can't go blank because one is unreachable.
 import { h, price, lakh, percent } from './core.js';
 
-const INK = { grid: '#19212d', axis: '#8290a3', up: '#1fa583', down: '#e5646e', accent: '#5b8def', text: '#e7ebf2', surface: '#10151d', cross: '#5b6a7f', plate: '#26324a' };
-const AVERAGE = { 20: '#9d7cf0', 50: '#b9822a', 200: '#5b8def' };
-const FONT = '11.5px Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif';
-const EXTRA = { band: '#8d9bb0', vwap: '#4fb3bf', lower: '#9db7f5', second: '#dda64a' };
+const INK = { grid: '#1a1e25', axis: '#868c98', up: '#17b98b', down: '#ee5261', accent: '#e3bd72', text: '#f3f1ec', surface: '#0d0f13', cross: '#7d8490', plate: '#2b313b' };
+const AVERAGE = { 20: '#9a7bf0', 50: '#c48a28', 200: '#5a9bf6' };
+const FONT = '13px Bahnschrift, "DIN Alternate", "Roboto Condensed", Inter, "Segoe UI", sans-serif';
+const EXTRA = { band: '#7f8794', vwap: '#3fb6c9', lower: '#9a7bf0', second: '#c48a28' };
 const AXIS = 66, FOOT = 24;
 const zone = (intraday) => ({ timeZone: intraday ? 'Asia/Kolkata' : 'UTC' });
 
@@ -104,22 +104,24 @@ export class PriceChart {
     for (const l of levels) meet(l.price);
     const pad = (high - low || Math.abs(high) * 0.02 || 1) * 0.06; low -= pad; high += pad;
     const bottom = volumeTop - 8, Y = (v) => top + ((high - v) / (high - low)) * (bottom - top), label = (v) => (compare ? percent(v, 1) : price(v));
+    if (this.options.name) { g.save(); g.font = `600 ${Math.round(Math.min(120, this.width / 7))}px Bahnschrift, Inter, sans-serif`; g.fillStyle = '#ffffff07'; g.textAlign = 'center'; g.fillText(this.options.name, this.width / 2, (top + bottom) / 2); g.restore(); }
     // grid and price scale
     const rough = (high - low) / Math.max(3, Math.floor((bottom - top) / 52)), power = 10 ** Math.floor(Math.log10(rough)), step = [1, 2, 2.5, 5, 10].map((n) => n * power).find((n) => n >= rough);
-    g.strokeStyle = INK.grid; g.fillStyle = INK.axis; g.lineWidth = 1; g.beginPath();
+    g.strokeStyle = INK.grid; g.fillStyle = INK.axis; g.lineWidth = 1; g.setLineDash([2, 4]); g.beginPath();
     for (let v = Math.ceil(low / step) * step; v < high; v += step) { const y = Math.round(Y(v)) + 0.5; g.moveTo(0, y); g.lineTo(this.width, y); g.fillText(label(v), this.width + 8, y); }
-    g.stroke(); this.dates(g, X, first, last, deep);
+    g.stroke(); g.setLineDash([]); this.dates(g, X, first, last, deep);
     g.save(); g.beginPath(); g.rect(0, 0, this.width, floor); g.clip();
     // volume
-    if (bands) { g.fillStyle = '#8d9bb012'; g.beginPath(); let started = false; for (let i = first; i <= last; i++) if (this.band[i]) { if (started) g.lineTo(X(i), Y(this.band[i][1])); else g.moveTo(X(i), Y(this.band[i][1])); started = true; } for (let i = last; i >= first; i--) if (this.band[i]) g.lineTo(X(i), Y(this.band[i][0])); g.fill(); }
+    if (bands) { g.fillStyle = '#aab2c00d'; g.beginPath(); let started = false; for (let i = first; i <= last; i++) if (this.band[i]) { if (started) g.lineTo(X(i), Y(this.band[i][1])); else g.moveTo(X(i), Y(this.band[i][1])); started = true; } for (let i = last; i >= first; i--) if (this.band[i]) g.lineTo(X(i), Y(this.band[i][0])); g.fill(); }
     const most = Math.max(...seen.map((s) => s.v), 1), body = Math.max(1, Math.min(14, unit * 0.68));
-    for (let i = first; i <= last; i++) { const s = this.bars[i], tall = (s.v / most) * (floor - volumeTop); g.fillStyle = s.c >= s.o ? '#1fa58355' : '#e5646e55'; g.fillRect(X(i) - body / 2, floor - tall, body, tall); }
+    for (let i = first; i <= last; i++) { const s = this.bars[i], tall = (s.v / most) * (floor - volumeTop); g.fillStyle = s.c >= s.o ? '#17b98b4d' : '#ee52614d'; g.fillRect(X(i) - body / 2, floor - tall, body, tall); }
     const path = (get, color, wide = 1.5) => { g.strokeStyle = color; g.lineWidth = wide; g.lineJoin = 'round'; g.beginPath(); let on = false; for (let i = first; i <= last; i++) { const v = get(i); if (v === null || v === undefined) { on = false; continue; } if (on) g.lineTo(X(i), Y(v)); else g.moveTo(X(i), Y(v)); on = true; } g.stroke(); };
-    if (line) path((i) => own(this.bars[i].c), INK.text, 2);
-    else for (let i = first; i <= last; i++) { // rising bars are hollow, so direction never depends on colour alone
+    if (line && !compare) { const shade = g.createLinearGradient(0, top, 0, bottom); shade.addColorStop(0, '#e3bd7238'); shade.addColorStop(1, '#e3bd7200'); g.fillStyle = shade; g.beginPath(); g.moveTo(X(first), bottom); for (let i = first; i <= last; i++) g.lineTo(X(i), Y(this.bars[i].c)); g.lineTo(X(last), bottom); g.fill(); }
+    if (line) path((i) => own(this.bars[i].c), compare ? INK.text : INK.accent, 2);
+    else for (let i = first; i <= last; i++) { // the legend gives each bar's change as a signed number, so direction never depends on colour alone
       const s = this.bars[i], x = Math.round(X(i)) + 0.5, rise = s.c >= s.o, y1 = Y(Math.max(s.o, s.c)), y2 = Y(Math.min(s.o, s.c)); g.strokeStyle = g.fillStyle = rise ? INK.up : INK.down; g.lineWidth = 1;
       g.beginPath(); g.moveTo(x, Y(s.h)); g.lineTo(x, y1); g.moveTo(x, y2); g.lineTo(x, Y(s.l)); g.stroke();
-      if (rise && body > 3) g.strokeRect(x - body / 2 + 0.5, y1, body - 1, Math.max(1, y2 - y1)); else g.fillRect(x - body / 2, y1, body, Math.max(1, y2 - y1));
+      g.fillRect(x - body / 2, y1, body, Math.max(1, y2 - y1));
     }
     if (compare) path((i) => against(this.benchmark[i]), INK.accent, 2); else for (const n of this.options.averages) path((i) => this.means[n][i], AVERAGE[n]);
     if (bands) for (const side of [0, 1]) path((i) => this.band[i]?.[side], EXTRA.band, 1);
@@ -130,8 +132,8 @@ export class PriceChart {
     if (this.options.marks) for (const m of this.marks) if (m.i >= first && m.i <= last) { const x = X(m.i); g.fillStyle = INK.plate; g.beginPath(); g.arc(x, volumeTop - 4, 8, 0, 7); g.fill(); g.fillStyle = INK.text; g.textAlign = 'center'; g.fillText({ dividend: 'D', split: 'S', scheme: 'R' }[m.kind], x, volumeTop - 3.5); g.textAlign = 'left'; }
     g.restore();
     if (lower) this.lower(g, { lower, X, first, last, from: floor, to: deep });
-    const plate = (v, color, ink = '#fff') => { const y = Math.max(8, Math.min(bottom + 6, Y(v))); g.fillStyle = color; g.fillRect(this.width + 1, y - 9, AXIS - 2, 18); g.fillStyle = ink; g.fillText(label(v), this.width + 8, y); };
-    const newest = this.bars.at(-1); if (own(newest.c) > low && own(newest.c) < high) plate(own(newest.c), newest.c >= newest.o ? '#14745c' : '#a33f48');
+    const plate = (v, color, ink = '#fff') => { const y = Math.max(8, Math.min(bottom + 6, Y(v))); g.fillStyle = color; g.beginPath(); g.roundRect(this.width + 2, y - 10, AXIS - 5, 20, 4); g.fill(); g.fillStyle = ink; g.fillText(label(v), this.width + 8, y); };
+    const newest = this.bars.at(-1), rose = newest.c >= newest.o; if (own(newest.c) > low && own(newest.c) < high) { const y = Math.round(Y(own(newest.c))) + 0.5; g.strokeStyle = rose ? '#17b98b88' : '#ee526188'; g.lineWidth = 1; g.setLineDash([2, 3]); g.beginPath(); g.moveTo(0, y); g.lineTo(this.width, y); g.stroke(); g.setLineDash([]); plate(own(newest.c), rose ? '#0d7a5b' : '#b23541'); }
     // crosshair
     const at = this.hover && this.bars[this.hover.i] ? this.hover.i : this.bars.length - 1;
     if (this.hover) {
@@ -145,8 +147,8 @@ export class PriceChart {
   lower(g, { lower, X, first, last, from, to }) {
     const name = this.options.lower, second = name === 'macd' ? this.macdSignal : null, marks = { rsi: [30, 70], macd: [0], score: [-0.3, 0.3] }[name], values = lower.slice(first, last + 1).concat(second ? second.slice(first, last + 1) : []).filter((v) => v !== null);
     let low = Math.min(...values, ...marks), high = Math.max(...values, ...marks); if (name === 'rsi') { low = 0; high = 100; } const top = from + 24, y = (v) => top + ((high - v) / (high - low || 1)) * (to - 6 - top), show = (v) => (name === 'rsi' ? v.toFixed(0) : v.toFixed(2));
-    g.strokeStyle = '#2d3949'; g.lineWidth = 1; g.beginPath(); g.moveTo(0, from + 0.5); g.lineTo(this.width + AXIS, from + 0.5); g.stroke();
-    g.save(); g.beginPath(); g.rect(0, from, this.width, to - from); g.clip(); g.strokeStyle = INK.grid; g.beginPath(); for (const m of marks) { g.moveTo(0, Math.round(y(m)) + 0.5); g.lineTo(this.width, Math.round(y(m)) + 0.5); } g.stroke();
+    g.strokeStyle = '#303641'; g.lineWidth = 1; g.beginPath(); g.moveTo(0, from + 0.5); g.lineTo(this.width + AXIS, from + 0.5); g.stroke();
+    g.save(); g.beginPath(); g.rect(0, from, this.width, to - from); g.clip(); if (name !== 'macd') { g.fillStyle = '#9a7bf012'; g.fillRect(0, y(marks[1]), this.width, y(marks[0]) - y(marks[1])); } g.strokeStyle = INK.grid; g.beginPath(); for (const m of marks) { g.moveTo(0, Math.round(y(m)) + 0.5); g.lineTo(this.width, Math.round(y(m)) + 0.5); } g.stroke();
     for (const [list, color] of [[second, EXTRA.second], [lower, EXTRA.lower]]) { if (!list) continue; g.strokeStyle = color; g.lineWidth = 1.5; g.beginPath(); let on = false; for (let i = first; i <= last; i++) { const v = list[i]; if (v === null || v === undefined) { on = false; continue; } if (on) g.lineTo(X(i), y(v)); else g.moveTo(X(i), y(v)); on = true; } g.stroke(); }
     g.restore(); g.fillStyle = INK.axis; marks.forEach((m, k) => { if (!k || Math.abs(y(m) - y(marks[0])) > 13) g.fillText(show(m), this.width + 8, y(m)); });
     const i = this.hover && this.bars[this.hover.i] ? this.hover.i : this.bars.length - 1, v = lower[i], text = { rsi: 'RSI (14)', macd: 'MACD (12, 26)', score: 'Model score' }[name]; let x = 12;
@@ -174,10 +176,10 @@ export class PriceChart {
   }
 }
 
-const svg = (tag, props, ...kids) => { const el = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const [k, v] of Object.entries(props)) el.setAttribute(k, v); el.append(...kids); return el; };
+export const svg = (tag, props, ...kids) => { const el = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const [k, v] of Object.entries(props)) el.setAttribute(k, v); el.append(...kids); return el; };
 export function spark(values) {
-  const low = Math.min(...values), high = Math.max(...values), x = (i) => (i / (values.length - 1)) * 72 + 1, y = (v) => 22 - ((v - low) / (high - low || 1)) * 20;
-  return svg('svg', { viewBox: '0 0 74 24', class: 'spark', 'aria-hidden': 'true' }, svg('path', { d: values.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)} ${y(v).toFixed(1)}`).join(''), fill: 'none', stroke: '#8290a3', 'stroke-width': 1.5 }), svg('circle', { cx: x(values.length - 1), cy: y(values.at(-1)), r: 2, fill: '#e7ebf2' }));
+  const low = Math.min(...values), high = Math.max(...values), x = (i) => (i / (values.length - 1)) * 72 + 1, y = (v) => 22 - ((v - low) / (high - low || 1)) * 20, d = values.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)} ${y(v).toFixed(1)}`).join(''), color = values.at(-1) >= values[0] ? INK.up : INK.down;
+  return svg('svg', { viewBox: '0 0 74 24', preserveAspectRatio: 'none', class: 'spark', 'aria-hidden': 'true' }, svg('path', { d: `${d}L73 24L1 24Z`, fill: color, opacity: 0.14 }), svg('path', { d, fill: 'none', stroke: color, 'stroke-width': 1.6, 'vector-effect': 'non-scaling-stroke' }));
 }
 
 /** One line over time with a readable hover. points: [seconds, value]. against: a second line of values on the same scale. */

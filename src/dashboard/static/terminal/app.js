@@ -1,4 +1,4 @@
-import { h, api, prefs, save, icon, tag, day, moment, closeLayer, openLayer, menu, empty, layer } from './core.js';
+import { h, api, prefs, save, icon, tag, day, price, change, moment, closeLayer, openLayer, menu, empty, layer } from './core.js';
 import { overviewPage, marketPage, quantPage, scannerPage, companyPage, openShare, go, shares } from './pages-market.js';
 import { portfolioPage, riskPage, experimentPage, researchPage, journalPage, systemPage, settingsPage } from './pages-work.js';
 import { claudePage } from './claude.js';
@@ -11,7 +11,7 @@ const apply = () => { document.documentElement.dataset.density = prefs.density; 
 function route() {
   const [id, arg] = location.hash.replace(/^#\/?/, '').split('/'), entry = real.find((p) => p[0] === id);
   if (!entry) { history.replaceState(null, '', `#/${real.some((p) => p[0] === prefs.start) ? prefs.start : 'overview'}`); return route(); }
-  closeLayer(); leave?.(); leave = null; const page = $('page'); page.scrollTop = 0; document.title = `${entry[1]} · TradeVex`;
+  $('tape').hidden = id === 'overview'; closeLayer(); leave?.(); leave = null; const page = $('page'); page.scrollTop = 0; document.title = `${entry[1]} · TradeVex`;
   for (const a of document.querySelectorAll('.nav-item[href]')) if (a.hash === `#/${id}`) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   const symbol = arg ? decodeURIComponent(arg).toUpperCase() : undefined;
   leave = (id === 'settings' ? settingsPage(page, { apply, pages: real }) : entry[2](page, symbol)) || null; return undefined;
@@ -25,8 +25,12 @@ function nav() {
 function header() {
   const clock = h('b', {}), time = new Intl.DateTimeFormat('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' }), tickNow = () => { clock.textContent = time.format(new Date()); };
   tickNow(); setInterval(tickNow, 5000);
-  $('header').replaceChildren(h('a', { class: 'brand', href: '#/overview' }, h('img', { src: '/static/terminal/mark.svg', alt: '' }), h('span', {}, 'TradeVex')), h('button', { class: 'search', onclick: palette }, icon('search'), h('span', {}, 'Search shares and pages'), h('kbd', {}, 'Ctrl K')),
+  $('header').replaceChildren(h('a', { class: 'brand', href: '#/overview' }, h('img', { src: '/static/terminal/mark.svg', alt: '' }), h('span', {}, 'Trade', h('b', {}, 'Vex'))), h('button', { class: 'search', onclick: palette }, icon('search'), h('span', {}, 'Search shares and pages'), h('kbd', {}, 'Ctrl K')),
     h('div', { class: 'head-right' }, h('div', { class: 'head-item head-mid', id: 'phase' }), h('div', { class: 'head-item head-mid' }, clock, 'IST'), h('div', { class: 'head-item head-wide', title: 'Real orders are blocked in code' }, h('span', { class: 'chip' }, 'Paper only')), h('button', { class: 'head-item head-mid', id: 'data', onclick: (e) => sources(e.currentTarget) }, tag('off', 'Checking data')), h('button', { class: 'head-item', id: 'alerts', 'aria-label': 'Alerts', onclick: (e) => alerts(e.currentTarget) }, icon('bell'))));
+}
+/** Latest index values, standing still. The overview has its own, larger set. */
+async function tape() {
+  try { const d = await api('indices', {}, { fresh: 60000 }); if (d.error) throw new Error(d.error); $('tape').replaceChildren(...d.indices.map((q) => h('span', { title: `${q.source}, ${day(q.date)}` }, q.name, h('b', {}, price(q.value)), change(q.change))), tag('off', `Yahoo, ${day(d.indices[0].date)}`)); } catch { $('tape').replaceChildren(tag('off', 'Index prices aren’t available now')); }
 }
 async function refresh() {
   try {
@@ -62,5 +66,5 @@ addEventListener('keydown', (e) => {
   }
 });
 addEventListener('hashchange', route);
-apply(); nav(); header(); route();
+apply(); nav(); header(); route(); tape(); setInterval(tape, 300000);
 (async function watch() { const soon = document.hidden && status ? false : await refresh(); setTimeout(watch, soon ? 3000 : 60000); }());
