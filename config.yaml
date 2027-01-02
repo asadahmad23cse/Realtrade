@@ -248,6 +248,10 @@ signals:
   automatic: true
   backup_folders: ["~/TradeVexBackups"]   # add a folder on another disk, for example "E:/TradeVexBackups"
 
+# true: also read daily prices from Upstox and compare them (docs/upstox-prices.md). Needs the read-only token in .env.
+prices:
+  upstox: false
+
 # Direct questions to Claude cost money. Off: copy the question and paste the answer.
 claude:
   automatic: false

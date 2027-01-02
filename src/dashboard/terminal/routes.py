@@ -41,6 +41,11 @@ def warm() -> None:
     threading.Thread(target=quant.ready, daemon=True).start()
     if (terminal.config.get("signals") or {}).get("automatic", True):
         terminal.desk.keep_running()
+    if (terminal.config.get("prices") or {}).get("upstox") is True:
+        from src.desk.compare import Comparison
+        from src.desk.watch import notify
+
+        Comparison(terminal.desk, tell=notify).keep_running()
 
 
 def page() -> HTMLResponse:
