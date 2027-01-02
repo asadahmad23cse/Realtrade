@@ -1,25 +1,25 @@
 import { h, api, fill, prefs, save, resetLayout, icon, panel, table, percent, price, whole, rupees, day, moment, tag, empty, note, facts, pairs, segments, tabs, toast, copy, change, NONE, fresh } from './core.js';
-import { lineChart } from './chart.js';
-import { shares, tradesTable } from './pages-market.js';
+import { areaChart } from './visuals.js';
+import { deskData, newTrade, stateOf, live, RULE } from './desk.js';
+import { shares } from './pages-market.js';
 
 const top = (title, ...rest) => h('div', { class: 'top' }, h('h1', {}, title), rest);
 
 // ---- paper account ----
 export function portfolioPage(page) {
-  page.replaceChildren(top('Paper account', h('span', { class: 'chip' }, 'Simulated money')), h('div', {}));
-  fill(page.lastChild, () => api('portfolio'), (p) => {
-    if (!p.connected) return empty(p.message, 'Start the dashboard with: python main.py --mode dashboard');
-    const pct = (v) => percent(v === null ? null : v / 100), part = h('div', {}), show = (v) => part.replaceChildren(views[v]());
-    const views = {
-      positions: () => (p.positions.length ? table([{ label: 'Share', cell: (r) => r.asset }, { label: 'Opened', cell: (r) => moment(r.opened_at) }, { label: 'Entry', num: true, cell: (r) => price(r.entry_price) }, { label: 'Now', num: true, cell: (r) => price(r.current_price) }, { label: 'Stop', num: true, cell: (r) => price(r.stop_loss) }, { label: 'Size', num: true, cell: (r) => percent(r.position_size_pct / 100, 1, false) }, { label: 'After costs', num: true, cell: (r) => change(r.net_pnl_pct / 100) }], p.positions) : empty('No open positions', 'The whole account is in cash.')),
-      trades: () => tradesTable(p.trades),
-      orders: () => (p.orders.length ? table([{ label: 'Time', cell: (r) => moment(r.updated_at) }, { label: 'Share', cell: (r) => r.asset }, { label: 'Side', cell: (r) => r.side }, { label: 'State', cell: (r) => r.state }, { label: 'Asked', num: true, cell: (r) => whole(r.requested_qty) }, { label: 'Filled', num: true, cell: (r) => whole(r.filled_qty) }, { label: 'Price', num: true, cell: (r) => price(r.fill_price) }, { label: 'Reason', cell: (r) => r.error || '' }], p.orders) : empty('No simulated orders yet')),
-    };
-    show('positions');
-    return [!p.traded && note('info', 'No paper trades yet. Returns and ratios stay blank until there are some.'), h('div', { class: 'grid c21' }, panel('Account', {}, facts([['Value', rupees(p.value)], ['Started with', rupees(p.starting_capital)], ['Invested', percent(p.invested_pct / 100, 1, false)], ['Today', pct(p.daily_pnl_pct)], ['Total return', pct(p.total_return_pct)], ['Open, after costs', pct(p.unrealized_pnl_pct)], ['Drawdown now', pct(p.current_drawdown_pct)], ['Worst drawdown', pct(p.max_drawdown_pct)], ['Closed trades', whole(p.closed_trades)], ['Won', p.win_rate === null ? NONE : percent(p.win_rate / 100, 0, false)], ['Profit factor', price(p.profit_factor)], ['Sharpe ratio', price(p.sharpe), p.sharpe === null && 'needs 60 days']])),
-      panel('What this account can’t do yet', {}, h('ul', { class: 'list' }, p.missing.map(([t, d]) => h('li', {}, tag('off', ''), h('div', { class: 'grow' }, t, h('small', {}, d))))))),
-    h('section', { class: 'panel' }, tabs([['positions', `Positions (${p.positions.length})`], ['trades', `Trades (${p.trades.length})`], ['orders', `Orders (${p.orders.length})`]], 'positions', show), part), note('info', 'The results experiment keeps separate records. Its trades never appear here.', h('a', { href: '#/experiment' }, 'Open the experiment'))];
-  });
+  let who = 'auto'; const box = h('div', {}), again = () => fill(box, () => deskData(0), draw);
+  const pick = segments([['auto', 'Automatic'], ['manual', 'My trades']], who, (v) => { who = v; fill(box, () => deskData(), draw); }, 'Account');
+  page.replaceChildren(top('Paper account', h('span', { class: 'chip' }, 'Simulated money'), h('div', { class: 'right' }, pick, h('button', { class: 'btn main', onclick: () => newTrade(prefs.symbol, again) }, icon('plus'), 'Paper trade'))), box);
+  function draw(d) {
+    const a = d.accounts[who], own = d.rows.filter((r) => r.origin === who && r.trade === 'accepted'), open = own.filter(live), shut = own.filter((r) => r.status === 'closed'), won = shut.filter((r) => r.net > 0).length, line = a.line.map((p) => [Date.parse(p.day) / 1000, p.value / a.capital - 1]), base = d.benchmark[0]?.[1];
+    let peak = a.capital, deepest = 0; for (const p of a.line) { peak = Math.max(peak, p.value); deepest = Math.min(deepest, p.value / peak - 1); }
+    const list = (rows, closed) => (rows.length ? table([{ label: 'Share', cell: (r) => [h('span', { class: 'sym' }, r.symbol), ' ', h('small', {}, RULE[r.strategy])] }, { label: closed ? 'Result' : 'State', cell: (r) => tag(...stateOf(r)) }, { label: 'Shares', num: true, cell: (r) => whole(r.quantity) }, { label: 'Bought', num: true, cell: (r) => price(r.entry) }, { label: closed ? 'Sold' : 'Now', num: true, cell: (r) => price(r.price) }, { label: 'Stop', num: true, cell: (r) => price(r.stop) }, { label: 'Costs', num: true, cell: (r) => (r.money ? rupees(r.money.charges + r.money.slippage) : NONE) }, { label: 'After costs', num: true, cell: (r) => (r.money ? [rupees(r.money.net), ' ', change(r.net)] : NONE) }], rows, { open: (r) => { location.hash = `#/signals/${encodeURIComponent(r.id)}`; } }) : empty(closed ? 'No closed trade yet' : 'No open position', closed ? '' : 'The whole account is in cash.'));
+    const row = (...parts) => h('div', { class: 'grid' }, parts);
+    return [h('div', { class: 'grid c21' }, panel('Against the Nifty 500', {}, line.length > 1 ? areaChart([{ name: 'Account', color: '#e3bd72', points: line }, ...(base ? [{ name: 'Nifty 500', color: '#8d94a1', points: d.benchmark.map(([t, v]) => [Date.parse(t) / 1000, v / base - 1]) }] : [])], { format: (v) => percent(v, 1), line: 0, height: 250, label: 'Paper account against the Nifty 500' }) : empty('The line starts with the second session', 'Returns stay blank until there are some.')),
+      panel('Account', {}, pairs([['Value', rupees(a.value)], ['Started with', rupees(a.capital)], ['Total return', line.length > 1 ? change(a.value / a.capital - 1) : NONE], ['Invested', `${rupees(a.held)}, ${percent(a.held / a.value, 1, false)}`], ['Realised result', shut.length ? rupees(a.realised) : NONE], ['Costs paid', shut.length ? rupees(a.costs) : NONE], ['Won', shut.length ? `${won} of ${shut.length}${shut.length < 30 ? ', too few to judge' : ''}` : NONE], ['Worst fall from a high', line.length > 1 ? percent(deepest, 1) : NONE], ['Lost if every stop is hit', rupees(a.stop_risk)]]))),
+    row(panel('Open and ordered', { flush: true }, list(open))), row(panel('Closed', { flush: true }, list(shut, true))), note('info', 'Shares are bought at the official open. Partial fills and next-day settlement aren’t simulated. Each purchase must pass the risk limits.', h('a', { href: '#/risk' }, 'See the limits'))];
+  }
+  fill(box, () => deskData(), draw);
 }
 
 // ---- risk ----
@@ -40,7 +40,7 @@ export function riskPage(page, symbol = prefs.symbol) {
   fill(limits, () => api('risk'), (r) => {
     const say = (v, u) => (v === null ? 'Unknown' : u === '%' ? percent(v / 100, 1, false) : whole(v)), words = { ok: 'Within limit', near: 'Close to limit', breached: 'Over limit', unknown: 'Can’t be measured' };
     fill(other, async () => r, () => [h('ul', { class: 'list' }, h('li', {}, tag(r.stop.engaged ? 'done' : 'problem', ''), h('div', { class: 'grow' }, r.stop.text, h('small', {}, 'Changing this needs a code change and your approval. No page can do it.'))), r.rules.map((t) => h('li', {}, tag('you', ''), h('div', { class: 'grow' }, t))), h('li', {}, tag('off', ''), h('div', { class: 'grow' }, 'Sector exposure', h('small', {}, r.concentration))), h('li', {}, tag(r.reconciliation.length ? 'you' : 'off', ''), h('div', { class: 'grow' }, 'Order matching', h('small', {}, r.reconciliation.length ? `${r.reconciliation.length} records, latest: ${r.reconciliation[0].message}` : 'No orders to match yet'))))]);
-    return h('div', { class: 'grid' }, panel('Account limits', { flush: true, right: r.traded ? '' : 'No positions' }, table([{ label: 'Limit', cell: (x) => [x.name, h('div', { class: 'sub' }, x.meaning)] }, { label: 'Now', num: true, cell: (x) => say(x.current, x.unit) }, { label: 'Most allowed', num: true, cell: (x) => say(x.limit ?? null, x.unit) }, { label: 'Used', cell: (x) => x.used !== null && h('div', { class: `meter ${x.state}`, role: 'meter', 'aria-valuenow': Math.round(x.used * 100), 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-label': x.name }, h('i', { style: { width: `${Math.min(100, x.used * 100)}%` } })) }, { label: 'Status', cell: (x) => tag(x.state, words[x.state]) }], r.limits)));
+    return h('div', { class: 'grid' }, panel('Account limits', { flush: true, right: r.loading ? 'Reading prices' : r.traded ? '' : 'No positions' }, table([{ label: 'Limit', cell: (x) => [x.name, h('div', { class: 'sub' }, x.meaning)] }, { label: 'Now', num: true, cell: (x) => say(x.current, x.unit) }, { label: 'Most allowed', num: true, cell: (x) => say(x.limit ?? null, x.unit) }, { label: 'Used', cell: (x) => x.used !== null && h('div', { class: `meter ${x.state}`, role: 'meter', 'aria-valuenow': Math.round(x.used * 100), 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-label': x.name }, h('i', { style: { width: `${Math.min(100, x.used * 100)}%` } })) }, { label: 'Status', cell: (x) => tag(x.state, words[x.state]) }], r.limits)));
   });
 }
 

@@ -46,6 +46,9 @@ export class PriceChart {
   /** The model's signal changes and its daily score, drawn only on the daily chart. */
   study({ marks = [], scores = [] }) { const at = new Map(this.bars.map((b, i) => [b.t, i])); this.signals = marks.map((m) => ({ i: at.get(m.time), side: m.side })).filter((m) => m.i !== undefined); const line = new Map(scores); this.score = this.bars.map((b) => line.get(b.t) ?? null); this.draw(); }
 
+  /** Signal, purchase and sale of paper trades: [{ time, letter, text }]. */
+  trades(marks) { const at = new Map(this.bars.map((b, i) => [b.t, i])); this.fills = marks.map((m) => ({ ...m, i: at.get(m.time) })).filter((m) => m.i !== undefined); this.draw(); }
+
   show(count) { const end = this.bars.length + 3; this.view = [Math.max(-2, end - count), end]; this.draw(); }
 
   change(options) { Object.assign(this.options, options); this.draw(); }
@@ -126,9 +129,11 @@ export class PriceChart {
     if (compare) path((i) => against(this.benchmark[i]), INK.accent, 2); else for (const n of this.options.averages) path((i) => this.means[n][i], AVERAGE[n]);
     if (bands) for (const side of [0, 1]) path((i) => this.band[i]?.[side], EXTRA.band, 1);
     if (vwap) path((i) => this.vwap[i], EXTRA.vwap);
-    for (const l of levels) { const y = Math.round(Y(l.price)) + 0.5; g.strokeStyle = { stop: INK.down, target: INK.up }[l.kind] || INK.axis; g.setLineDash([6, 4]); g.lineWidth = 1; g.beginPath(); g.moveTo(0, y); g.lineTo(this.width, y); g.stroke(); g.setLineDash([]); g.fillStyle = INK.text; g.textAlign = 'right'; g.fillText(`${l.name} ${price(l.price)}`, this.width - 8, y - 9); g.textAlign = 'left'; }
+    for (const l of levels) { const y = Math.round(Y(l.price)) + 0.5; g.strokeStyle = { stop: INK.down, target: INK.up, entry: INK.accent }[l.kind] || INK.axis; g.setLineDash([6, 4]); g.lineWidth = 1; g.beginPath(); g.moveTo(0, y); g.lineTo(this.width, y); g.stroke(); g.setLineDash([]); const words = `${l.name} ${price(l.price)}`; g.fillStyle = 'rgba(12,14,18,.82)'; g.fillRect(4, y - 17, g.measureText(words).width + 8, 16); g.fillStyle = INK.text; g.textAlign = 'left'; g.fillText(words, 8, y - 9); }
     if (this.options.signals && !compare) for (const s of this.signals || []) if (s.i >= first && s.i <= last) { // triangle below the bar for BUY, above it for SELL
       const b = this.bars[s.i], x = X(s.i), y = s.side > 0 ? Y(line ? b.c : b.l) + 9 : Y(line ? b.c : b.h) - 9, d = s.side > 0 ? 1 : -1; g.beginPath(); g.moveTo(x, y - 4 * d); g.lineTo(x + 5, y + 5 * d); g.lineTo(x - 5, y + 5 * d); g.closePath(); g.lineWidth = 3; g.strokeStyle = INK.surface; g.stroke(); g.fillStyle = s.side > 0 ? INK.up : INK.down; g.fill(); }
+    for (const [k, m] of (this.fills || []).entries()) if (m.i >= first && m.i <= last && !compare) { // gold letters: S signal, B bought, X sold
+      const same = this.fills.slice(0, k).filter((x) => x.i === m.i).length, x = X(m.i), y = Math.max(top + 10, Y(line ? this.bars[m.i].c : this.bars[m.i].h) - 17 - same * 20); g.fillStyle = INK.surface; g.beginPath(); g.arc(x, y, 10.5, 0, 7); g.fill(); g.fillStyle = m.letter === 'S' ? '#3a2f17' : INK.accent; g.beginPath(); g.arc(x, y, 8.5, 0, 7); g.fill(); g.fillStyle = m.letter === 'S' ? INK.accent : '#17120a'; g.textAlign = 'center'; g.fillText(m.letter, x, y + 0.5); g.textAlign = 'left'; }
     if (this.options.marks) for (const m of this.marks) if (m.i >= first && m.i <= last) { const x = X(m.i); g.fillStyle = INK.plate; g.beginPath(); g.arc(x, volumeTop - 4, 8, 0, 7); g.fill(); g.fillStyle = INK.text; g.textAlign = 'center'; g.fillText({ dividend: 'D', split: 'S', scheme: 'R' }[m.kind], x, volumeTop - 3.5); g.textAlign = 'left'; }
     g.restore();
     if (lower) this.lower(g, { lower, X, first, last, from: floor, to: deep });
@@ -172,7 +177,7 @@ export class PriceChart {
     const item = (name, value, tone) => h('span', {}, name, ' ', h('b', { class: tone }, value)), key = (color, name, value) => h('span', {}, h('i', { class: 'key', style: { background: color } }), name, ' ', h('b', {}, value));
     const mark = this.options.marks && this.marks.find((m) => m.i === i);
     this.read.replaceChildren(h('b', {}, when), ...(compare ? [key(INK.text, 'Share', percent(own(s.c), 1)), key(INK.accent, 'Nifty 500', percent(against(this.benchmark[i]), 1)), h('span', {}, 'since the left edge')]
-      : [item('O', price(s.o)), item('H', price(s.h)), item('L', price(s.l)), item('C', price(s.c)), h('b', { class: move > 0 ? 'up' : move < 0 ? 'down' : '' }, percent(move)), item('Vol', lakh(s.v)), ...this.options.averages.map((n) => key(AVERAGE[n], `${n}-bar`, price(this.means[n][i]))), this.options.bands && this.band[i] ? key(EXTRA.band, 'Bollinger', `${price(this.band[i][0])} to ${price(this.band[i][1])}`) : '', this.options.vwap && this.intraday ? key(EXTRA.vwap, 'VWAP', price(this.vwap[i])) : '', this.options.signals && this.signals?.some((m) => m.i === i) ? h('b', {}, `Model turned to ${this.signals.find((m) => m.i === i).side > 0 ? 'BUY' : 'SELL'}`) : '']), mark ? h('b', {}, mark.text) : '');
+      : [item('O', price(s.o)), item('H', price(s.h)), item('L', price(s.l)), item('C', price(s.c)), h('b', { class: move > 0 ? 'up' : move < 0 ? 'down' : '' }, percent(move)), item('Vol', lakh(s.v)), ...this.options.averages.map((n) => key(AVERAGE[n], `${n}-bar`, price(this.means[n][i]))), this.options.bands && this.band[i] ? key(EXTRA.band, 'Bollinger', `${price(this.band[i][0])} to ${price(this.band[i][1])}`) : '', this.options.vwap && this.intraday ? key(EXTRA.vwap, 'VWAP', price(this.vwap[i])) : '', this.options.signals && this.signals?.some((m) => m.i === i) ? h('b', {}, `Model turned to ${this.signals.find((m) => m.i === i).side > 0 ? 'BUY' : 'SELL'}`) : '']), mark ? h('b', {}, mark.text) : '', ...(this.fills || []).filter((m) => m.i === i && !compare).map((m) => h('b', { class: 'gold' }, m.text)));
   }
 }
 

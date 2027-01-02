@@ -97,7 +97,7 @@ TRIAL = {
     "params": {"rule": word(approved.RULES), "universe": number(1, 5000, whole=True), "cost": number(0, 0.05), "input": word(approved.INPUTS),
                "horizon": either(word(approved.HORIZONS), number(1, 250, whole=True)), "model": word(approved.MODELS), "sample": word(approved.SAMPLES),
                "holding": number(1, 250, whole=True)},
-    "metrics": {**dict.fromkeys(("annual", "max_dd", "vs_broad", "annual_cheap", "annual_dear", "annual_wipeout"), change),
+    "metrics": {**dict.fromkeys(("annual", "max_dd", "vs_broad", "annual_cheap", "annual_dear", "annual_wipeout", "average", "ahead", "ahead_to_2019", "ahead_from_2020"), change),
                 **dict.fromkeys(("sharpe", "gross_sharpe", "net_sharpe"), sharpe),
                 **dict.fromkeys(("t", "t_vs_broad", "t_vs_fund", "t_minus_shared", "net_t", "gain_t"), t_value),
                 **dict.fromkeys(("luck_p", "share_positive", "p_adjusted", "hit"), ratio),

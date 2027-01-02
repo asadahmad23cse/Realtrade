@@ -68,7 +68,7 @@ class TerminalCase(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name)
         self.terminal = Terminal(prices()[1], Yahoo(download=lambda *a, **k: bars([10.0, 10.5, math.nan])),
-                                 lambda: SATURDAY, self.folder / "none.db", self.folder / "heads.txt")
+                                 lambda: SATURDAY, self.folder / "none.db", self.folder / "heads.txt", ledger=self.folder / "signals.db")
         self.terminal.connect(None, PortfolioTracker(initial_capital=100_000.0), CONFIG)
 
 
@@ -170,10 +170,15 @@ class AddressTests(TerminalCase):
         self.addCleanup(swap.stop)
         self.client = TestClient(api.app)
 
-    def test_every_address_only_reads(self) -> None:
+    def test_addresses_read_except_the_paper_record(self) -> None:
         mine = {path: set(found) for path, found in api.app.openapi()["paths"].items() if path.startswith("/api/terminal/")}
-        self.assertEqual(len(mine), 19)
+        writing = {f"/api/terminal/desk/{name}" for name in ("scan", "trade", "close", "answer", "ask")}
+        self.assertEqual({p for p, ways in mine.items() if ways == {"post"}}, writing)
         for path, ways in mine.items():
+            if path in writing:  # another site can't send these: it lacks the header, or the browser names its origin
+                for headers in ({}, {"X-TradeVex": "1", "Origin": "https://example.com"}):
+                    self.assertEqual(self.client.post(path, json={}, headers=headers).status_code, 403, path)
+                continue
             self.assertEqual(ways, {"get"}, path)
             self.assertEqual([self.client.request(way, path).status_code for way in ("POST", "PUT", "PATCH", "DELETE")], [405] * 4, path)
 
@@ -194,11 +199,12 @@ class AddressTests(TerminalCase):
         self.assertIn("default-src 'self'", page.headers["content-security-policy"])
         self.assertEqual(self.client.get("/classic").status_code, 200)
 
-    def test_page_scripts_cannot_write_or_inject(self) -> None:
+    def test_page_scripts_write_only_to_the_paper_record(self) -> None:
         code = "".join(p.read_text(encoding="utf-8") for p in STATIC.glob("*.js"))
-        for bad in ("innerHTML", "insertAdjacentHTML", "document.write", "eval(", "method:", "XMLHttpRequest", "WebSocket", "sendBeacon", "https://cdn"):
+        for bad in ("innerHTML", "insertAdjacentHTML", "document.write", "eval(", "XMLHttpRequest", "WebSocket", "sendBeacon", "https://cdn"):
             self.assertNotIn(bad, code)
-        self.assertEqual(len(re.findall(r"\bfetch\(", code)), 1)
+        self.assertEqual((len(re.findall(r"\bfetch\(", code)), code.count("method:")), (1, 1))
+        self.assertEqual(set(re.findall(r"\bsend\('([^']+)'", code)) - {"scan", "trade", "close", "answer", "ask"}, set())
         self.assertNotRegex((STATIC / "index.html").read_text(encoding="utf-8"), r"<script(?![^>]*src=)|style=|https?://")
 
     def test_every_named_import_exists(self) -> None:
@@ -215,7 +221,7 @@ class BlindingTests(StoppingTests):
 
     def answers(self) -> dict:
         terminal = Terminal(prices()[1], Yahoo(download=lambda *a, **k: bars([10.0])), lambda: ist("2027-06-20T09:00"),
-                            self.journal.path, self.folder / "heads.txt")
+                            self.journal.path, self.folder / "heads.txt", ledger=self.folder / "signals.db")
         terminal.connect(None, PortfolioTracker(initial_capital=100_000.0), CONFIG)
         names = ("status", "overview", "scanner", "portfolio", "risk", "experiment", "research", "decisions", "assistant", "system")
         return {n: getattr(terminal, n)() for n in names} | {"company": terminal.company("AAA")}

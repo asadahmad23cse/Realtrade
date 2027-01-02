@@ -1,42 +1,12 @@
-import { h, api, fill, put, prefs, save, star, icon, panel, table, change, percent, price, whole, crore, lakh, times, rupees, day, moment, tag, fresh, empty, bones, note, facts, pairs, segments, tabs, drawer, menu, toast, keepFile, tone, NONE } from './core.js';
-import { PriceChart, lineChart, spark } from './chart.js';
+import { h, api, fill, put, prefs, save, star, icon, panel, table, change, percent, price, whole, crore, lakh, times, rupees, day, moment, tag, fresh, empty, bones, note, pairs, segments, tabs, drawer, menu, toast, keepFile, tone, NONE } from './core.js';
+import { PriceChart, spark } from './chart.js';
+import { deskData, bySymbol, signalChip, chartMarks, chartLevels, RULE, stateOf, live, newTrade } from './desk.js';
 import { askClaude } from './claude.js';
 import { QUANT_TABS, signalConsole, indicatorsTab, quantTab, levelLines } from './quant.js';
 
 export const go = (path) => { location.hash = `#/${path}`; };
 export const openShare = (symbol) => { save({ symbol }); go(`market/${encodeURIComponent(symbol)}`); };
 export const shares = async () => api('scanner', {}, { fresh: 600000 });
-
-// ---- overview ----
-const mover = (title, rows, third = 'change') => panel(title, { flush: true }, rows.length ? table([
-  { label: 'Share', cell: (r) => [h('span', { class: 'sym', title: r.flags.join(', ') }, r.symbol), ' ', r.flags.length ? h('small', { class: 'warn' }, 'Check') : h('small', {}, r.name)], class: 'cut' }, { label: 'Close', num: true, cell: (r) => price(r.close) },
-  third === 'change' ? { label: 'Volume', num: true, cell: (r) => times(r.relative_volume) } : { label: 'Volume', num: true, cell: (r) => h('b', { class: 'strong' }, times(r.relative_volume)) }, { label: 'Change', num: true, cell: (r) => change(r.change) }], rows, { open: (r) => openShare(r.symbol) }) : empty('No prices'));
-
-export function overviewPage(page) {
-  const strip = h('div', { class: 'grid strip' }), rest = h('div', {}), sectors = h('div', {}), when = h('span', {});
-  page.replaceChildren(h('div', { class: 'top' }, h('h1', {}, 'Overview'), when), strip, rest);
-  strip.append(...Array.from({ length: 6 }, () => h('div', { class: 'quote' }, bones(3))));
-  const indices = api('indices', {}, { fresh: 60000 });
-  indices.then((d) => {
-    when.replaceChildren(d.error ? '' : h('span', { class: 'faint' }, `Indices: Yahoo, ${d.old_answer ? 'last good answer, ' : ''}${d.indices[0]?.source || ''}`));
-    strip.replaceChildren(...(d.error ? [h('div', { class: 'quote', style: { 'grid-column': '1/-1' } }, empty('Index prices aren’t available', d.error, h('button', { class: 'btn', onclick: () => overviewPage(page) }, 'Try again')))] : d.indices.map((q) => h('div', { class: 'quote', title: `${q.source}, ${day(q.date)}` }, h('div', { class: 'soft' }, q.name), h('div', { class: 'line' }, h('div', {}, h('div', { class: 'v' }, price(q.value)), change(q.change)), spark(q.recent)), q.fresh.state === 'stale' && fresh(q.fresh, q.date)))));
-  }).catch((e) => strip.replaceChildren(h('div', { class: 'quote', style: { 'grid-column': '1/-1' } }, empty('Index prices aren’t available', e.message))));
-  fill(sectors, () => indices, (d) => { if (!d.sectors.length) return empty('Sector prices aren’t available', d.error); const most = Math.max(...d.sectors.map((s) => Math.abs(s.change)), 0.005); return h('div', { class: 'bars' }, d.sectors.map((s) => [h('span', {}, s.name), h('div', { class: 'track', title: `${s.name}: ${percent(s.change)} on the day, ${percent(s.month)} in a month` }, h('i', { class: s.change < 0 ? 'neg' : 'pos', style: { width: `${(Math.abs(s.change) / most) * 48}%` } })), h('span', { class: `num ${tone(s.change)}` }, percent(s.change))])); });
-  fill(rest, () => api('overview', {}, { fresh: 60000 }), (d) => {
-    const b = d.breadth, total = b.up + b.down + b.flat, p = d.portfolio, r = d.routine, study = d.experiment;
-    const shown = r.running ? r.items.filter((i) => i.today) : r.items.slice(0, 6);
-    return [h('div', { class: 'grid c3' },
-      panel(r.running ? 'Do today' : 'Before the experiment can start', { right: h('a', { href: '#/experiment' }, 'Open') }, shown.length ? h('ul', { class: 'list' }, shown.map((i) => h('li', {}, tag(i.status || 'todo', ''), h('div', { class: 'grow' }, i.item, h('small', {}, i.when || i.detail))))) : empty('Nothing to do today')),
-      panel('Market breadth', { right: fresh(d.fresh, d.date) }, h('div', { class: 'split', role: 'img', 'aria-label': `${b.up} rose, ${b.down} fell, ${b.flat} unchanged` }, h('i', { style: { flex: b.up, background: 'var(--up-mark)' } }), h('i', { style: { flex: b.flat || 0.01, background: 'var(--line-strong)' } }), h('i', { style: { flex: b.down, background: 'var(--down-mark)' } })),
-        h('p', {}, h('b', { class: 'up' }, `${b.up} rose`), h('span', { class: 'faint' }, `  ·  ${b.flat} unchanged  ·  `), h('b', { class: 'down' }, `${b.down} fell`), h('span', { class: 'faint' }, ` of the ${total} most traded`)), lineChart(b.history.map(([t, v]) => [t, v]), { format: (v) => percent(v, 0, false), label: 'Share of companies rising each day', middle: 0.5 }), pairs([['Above their 200-day average', percent(b.above_200, 0, false)], ['New 1-year highs / lows', `${b.new_highs} / ${b.new_lows}`]])),
-      panel('Sectors', { right: 'NSE indices, latest day' }, sectors)),
-    h('div', { class: 'grid c3' }, mover('Largest rises', d.gainers), mover('Largest falls', d.losers), mover('Unusual volume', d.active, 'volume')),
-    h('div', { class: 'grid c3' },
-      panel('Paper account', { right: h('a', { href: '#/portfolio' }, 'Open') }, p.traded ? facts([['Value', rupees(p.value)], ['Today', percent(p.daily_pnl_pct / 100)], ['Total', percent(p.total_return_pct / 100)], ['Open positions', whole(p.open_positions)], ['Drawdown', percent(p.current_drawdown_pct / 100)], ['Invested', percent(p.invested_pct / 100, 1, false)]]) : [h('p', { class: 'strong' }, p.message), h('p', { class: 'soft' }, p.connected ? `${rupees(p.starting_capital)} of paper money, all in cash. No trading rule has passed testing, so nothing trades.` : 'Start the dashboard with main.py to load it.')]),
-      panel('Results experiment', { right: h('a', { href: '#/experiment' }, 'Open') }, h('p', { class: 'strong' }, study.state === 'not registered' ? 'Not registered' : { running: 'Running on paper', ended: 'Finished', problem: 'Stopped' }[study.state]), h('p', { class: 'soft' }, study.message), study.seasons.length ? pairs(study.seasons.slice(-2).map((s) => [`Quarter to ${day(s.season)}`, `${s.recorded} of ${s.companies} recorded`])) : null),
-      panel('Coming ex-dates', { right: 'Most traded shares' }, d.coming.length ? h('ul', { class: 'list' }, d.coming.map((a) => h('li', {}, h('a', { class: 'sym', href: `#/company/${encodeURIComponent(a.symbol)}` }, a.symbol), h('div', { class: 'grow soft cut', title: a.text }, a.text), h('span', { class: 'faint nowrap' }, day(a.ex_date))))) : empty('None in the saved files', `The files end on ${day(d.date)}, so later dates are missing.`), h('p', { class: 'faint', style: { 'margin-top': '6px' } }, 'Results dates need an allowed source. None is connected.')))];
-  }, 9);
-}
 
 // ---- market terminal ----
 /** The market page and the quant terminal share one workspace. The quant terminal swaps in its own side panel, tabs and chart tools. */
@@ -52,11 +22,14 @@ export function marketPage(page, symbol = prefs.symbol, quant = false) {
     el.addEventListener('pointerdown', (e) => { el.setPointerCapture(e.pointerId); const from = axis === 'x' ? e.clientX : e.clientY, was = current(), move = (m) => size(was + sign * ((axis === 'x' ? m.clientX : m.clientY) - from)); el.addEventListener('pointermove', move); el.addEventListener('pointerup', () => el.removeEventListener('pointermove', move), { once: true }); });
     el.addEventListener('keydown', (e) => { const d = { ArrowLeft: -16, ArrowRight: 16, ArrowUp: -16, ArrowDown: 16 }[e.key]; if (d) { size(current() + sign * d); e.preventDefault(); } }); return el;
   };
+  // the signals desk: a chip in the list, letters and levels on the daily chart
+  let deskRows = [], deskLive = new Map(); deskData().then((d) => { deskRows = d.rows; deskLive = bySymbol(d); if (rows.length) drawPicks(); mark(); if (!quant && details) drawSide(details); }).catch(() => {});
+  const mark = () => { const mine = prefs.frame === '1D' ? deskRows.filter((r) => r.symbol === now && r.trade !== 'missed') : [], held = mine.find(live); if (!chart.bars.length) return; chart.trades(chartMarks(mine)); if (!quant) chart.change({ levels: held ? chartLevels(held) : null }); };
   // left: list of shares
   const picks = h('div', { class: 'scroll', role: 'listbox', 'aria-label': 'Shares' }), find = h('input', { type: 'search', placeholder: 'Filter shares', 'aria-label': 'Filter shares' });
   const drawPicks = () => {
     const q = query.toUpperCase(), chosen = q ? rows.filter((r) => r.symbol.includes(q) || r.name.toUpperCase().includes(q)) : list === 'watch' ? prefs.watch.map((s) => rows.find((r) => r.symbol === s) || { symbol: s, name: 'Not in the newest file', flags: [] }) : rows.filter((r) => r.studied).sort(list === 'rise' ? (a, b) => b.change - a.change : (a, b) => a.turnover_rank - b.turnover_rank);
-    picks.replaceChildren(...(chosen.length ? chosen.slice(0, 120).map((r) => h('button', { class: 'pick', role: 'option', 'aria-selected': String(r.symbol === now), 'data-symbol': r.symbol, onclick: () => choose(r.symbol) }, h('span', { class: 'sym cut' }, r.symbol), recent[r.symbol]?.length > 1 && spark(recent[r.symbol]), h('span', { class: 'num' }, price(r.close)), h('span', { class: 'sub cut' }, quant && signals[r.symbol] && h('small', { class: `mark ${signals[r.symbol]}`, title: 'The model’s latest signal. It hasn’t passed testing.' }, signals[r.symbol]), r.name || crore(r.turnover_median)), h('span', { class: `num ${tone(r.change)}` }, percent(r.change)))) : [empty(q ? 'No share matches' : 'Your watchlist is empty', q ? 'Search uses NSE symbols and the names known here.' : 'Use the star beside any share.')]));
+    picks.replaceChildren(...(chosen.length ? chosen.slice(0, 120).map((r) => h('button', { class: 'pick', role: 'option', 'aria-selected': String(r.symbol === now), 'data-symbol': r.symbol, onclick: () => choose(r.symbol) }, h('span', { class: 'sym cut' }, r.symbol, deskLive.has(r.symbol) && signalChip(deskLive.get(r.symbol))), recent[r.symbol]?.length > 1 && spark(recent[r.symbol]), h('span', { class: 'num' }, price(r.close)), h('span', { class: 'sub cut' }, quant && signals[r.symbol] && h('small', { class: `mark ${signals[r.symbol]}`, title: 'The model’s latest signal. It hasn’t passed testing.' }, signals[r.symbol]), r.name || crore(r.turnover_median)), h('span', { class: `num ${tone(r.change)}` }, percent(r.change)))) : [empty(q ? 'No share matches' : 'Your watchlist is empty', q ? 'Search uses NSE symbols and the names known here.' : 'Use the star beside any share.')]));
     readSignals(chosen.slice(0, 20).map((r) => r.symbol).filter((s) => !(s in signals)));
   };
   const readSignals = (names) => { if (!names.length) return; for (const s of names) signals[s] = null; api('signals', { symbols: names.join(',') }, { fresh: 600000 }).then((d) => { Object.assign(signals, d.signals); Object.assign(recent, d.recent); drawPicks(); }).catch(() => {}); };
@@ -81,7 +54,7 @@ export function marketPage(page, symbol = prefs.symbol, quant = false) {
       const [d, bench] = await Promise.all([api('candles', { symbol: now, frame }, { fresh: daily ? 600000 : 60000 }), prefs.compare && frame === '1D' ? api('benchmark', {}, { fresh: 3600000 }).catch(() => null) : null]);
       if (mine !== ask) return;
       if (!d.candles.length) { chart.say(empty(`No ${frame} prices for ${now}`, d.error, h('div', { style: { display: 'flex', gap: '8px' } }, h('button', { class: 'btn', onclick: loadChart }, 'Try again'), !daily && h('button', { class: 'btn main', onclick: () => frames.children[3].click() }, 'Show daily chart')))); return; }
-      chart.change({ compare: !!bench?.line }); chart.set({ candles: d.candles, actions: d.actions, intraday: !daily, benchmark: bench?.line }); if (quant) { frameStudy = null; dress(); if (study) chart.study(lines(study)); if (lower === 'indicators') drawFoot(); } origin.replaceChildren(fresh(d.fresh, d.date), h('span', { title: d.source }, `  ${d.source}`));
+      chart.change({ compare: !!bench?.line }); chart.set({ candles: d.candles, actions: d.actions, intraday: !daily, benchmark: bench?.line }); if (quant) { frameStudy = null; dress(); if (study) chart.study(lines(study)); if (lower === 'indicators') drawFoot(); } mark(); origin.replaceChildren(fresh(d.fresh, d.date), h('span', { title: d.source }, `  ${d.source}`));
       if (prefs.compare && !bench?.line) toast(frame === '1D' ? 'Nifty 500 prices aren’t available now' : 'Comparing works on the 1D chart');
     } catch (e) { if (mine === ask) chart.say(empty('The chart couldn’t load', e.message, h('button', { class: 'btn', onclick: loadChart }, 'Try again'))); }
   }
@@ -106,12 +79,14 @@ export function marketPage(page, symbol = prefs.symbol, quant = false) {
       stat('Volume', `${lakh(d.volume)} (${times(d.relative_volume)})`), stat('Traded value', crore(d.turnover)), stat('Volatility', percent(d.volatility, 0, false), true), stat('1 month', change(d.month, 1), true), stat('Size rank', whole(d.turnover_rank), true));
   }
   function drawSide(d) {
+    const held = deskLive.get(d.symbol);
     put(sideBody,
+      held && h('div', { class: 'sidebox' }, h('h2', {}, 'Paper signal'), h('div', {}, tag(...stateOf(held))), pairs([['Strategy', RULE[held.strategy]], ['Stop', price(held.stop)], held.target && ['Target', price(held.target)], held.net !== null && ['After costs', change(held.net)]]), h('a', { href: `#/signals/${encodeURIComponent(held.id)}` }, 'Evidence and plan')),
       d.flags.length ? h('div', { class: 'sidebox' }, h('h2', {}, 'Check first'), d.flags.map((f) => h('div', {}, tag('stale', f)))) : null,
       h('div', { class: 'sidebox' }, h('h2', {}, 'Experiment group'), checkList(d.checks)),
       h('div', { class: 'sidebox' }, h('h2', {}, 'Measured'), pairs([['1 month', change(d.month)], ['1 year', change(d.year)], ['From 1-year high', percent(d.from_high, 1)], ['Volume vs normal', times(d.relative_volume)], ['Yearly swing (volatility)', percent(d.volatility, 0, false)], ['Normal daily value', crore(d.turnover_median)]])),
-      h('div', { class: 'sidebox' }, h('h2', {}, 'Claude'), h('p', { class: 'soft' }, 'No saved opinion. Claude isn’t connected.'), h('button', { class: 'btn', style: { 'margin-top': '8px' }, onclick: () => askClaude(d.name || d.symbol) }, icon('claude'), 'Get a prompt')),
-      h('div', { class: 'sidebox', style: { display: 'flex', gap: '8px', 'flex-wrap': 'wrap' } }, h('a', { class: 'btn main', href: `#/quant/${encodeURIComponent(d.symbol)}` }, 'Quant terminal'), h('a', { class: 'btn', href: `#/company/${encodeURIComponent(d.symbol)}` }, 'Company page'), h('a', { class: 'btn', href: `#/risk/${encodeURIComponent(d.symbol)}` }, 'Plan size')));
+      h('div', { class: 'sidebox' }, h('h2', {}, 'Claude'), h('p', { class: 'soft' }, held?.assessment ? held.assessment.summary : 'No saved opinion on this share.'), h('button', { class: 'btn', style: { 'margin-top': '8px' }, onclick: () => askClaude(d.name || d.symbol) }, icon('claude'), 'Get a prompt')),
+      h('div', { class: 'sidebox', style: { display: 'flex', gap: '8px', 'flex-wrap': 'wrap' } }, h('a', { class: 'btn main', href: `#/quant/${encodeURIComponent(d.symbol)}` }, 'Quant terminal'), h('a', { class: 'btn', href: `#/company/${encodeURIComponent(d.symbol)}` }, 'Company page'), h('button', { class: 'btn', onclick: () => newTrade(d.symbol) }, 'Paper trade')));
   }
   function choose(next) {
     now = next; save({ symbol: next }); study = frameStudy = null; history.replaceState(null, '', `#/${quant ? 'quant' : 'market'}/${encodeURIComponent(next)}`); document.title = `${next} · TradeVex`; details = null;
@@ -132,9 +107,9 @@ export const tradesTable = (rows) => (rows.length ? table([{ label: 'Opened', ce
 const COLUMNS = {
   close: ['Close', (r) => price(r.close)], change: ['Day', (r) => change(r.change)], week: ['1 week', (r) => change(r.week, 1)], month: ['1 month', (r) => change(r.month, 1)], quarter: ['3 months', (r) => change(r.quarter, 1)], year: ['1 year', (r) => change(r.year, 1)],
   momentum: ['Momentum', (r) => change(r.momentum, 1), 'Return from 12 months ago to 1 month ago'], relative_volume: ['Volume', (r) => times(r.relative_volume), 'Today’s volume against the median of the 20 days before'], volume: ['Shares traded', (r) => lakh(r.volume)],
-  turnover_median: ['Daily value', (r) => crore(r.turnover_median), 'Median value traded per day, six months'], turnover_rank: ['Rank', (r) => whole(r.turnover_rank), 'By median daily value'], volatility: ['Volatility', (r) => percent(r.volatility, 0, false), 'Yearly, from the last 60 days'], from_high: ['From high', (r) => percent(r.from_high, 1), 'Below the highest close of one year'], from_low: ['From low', (r) => percent(r.from_low, 1)],
+  turnover_median: ['Daily value', (r) => crore(r.turnover_median), 'Median value traded per day, six months'], turnover_rank: ['Rank', (r) => whole(r.turnover_rank), 'By median daily value'], volatility: ['Volatility', (r) => percent(r.volatility, 0, false), 'Yearly, from the last 60 days'], from_high: ['From high', (r) => percent(r.from_high, 1), 'Below the highest close of one year'], signal: ['Signal', (r) => (r.signal ? signalChip(r.signal) : NONE), 'A live paper signal. None has been proven.'], from_low: ['From low', (r) => percent(r.from_low, 1)],
 };
-const USUAL = ['close', 'change', 'relative_volume', 'month', 'momentum', 'from_high', 'turnover_median'];
+const USUAL = ['signal', 'close', 'change', 'relative_volume', 'month', 'momentum', 'from_high', 'turnover_median'];
 const START = { q: '', group: 'studied', flags: 'all', value: 0, sort: 'turnover_rank', up: true };
 export function scannerPage(page) {
   let view = { ...START, ...prefs.scan }, all = [], shown = [], height = 0; const columns = () => prefs.columns || USUAL;
@@ -142,13 +117,13 @@ export function scannerPage(page) {
   const body = h('tbody', {}), head = h('tr', {}), note_ = h('div', {});
   const keep = (c) => { view = { ...view, ...c }; save({ scan: view }); apply(); };
   const group = segments([['studied', 'Top 500'], ['watch', 'Watchlist'], ['all', 'All shares']], view.group, (v) => keep({ group: v }), 'Group');
-  const checks = h('select', { 'aria-label': 'Warnings', onchange: (e) => keep({ flags: e.target.value }) }, [['all', 'With or without warnings'], ['clean', 'No warnings'], ['flagged', 'Only with warnings']].map(([v, t]) => h('option', { value: v, selected: v === view.flags }, t)));
+  const checks = h('select', { 'aria-label': 'Warnings', onchange: (e) => keep({ flags: e.target.value }) }, [['all', 'With or without warnings'], ['clean', 'No warnings'], ['flagged', 'Only with warnings'], ['signal', 'With a paper signal']].map(([v, t]) => h('option', { value: v, selected: v === view.flags }, t)));
   const value = h('select', { 'aria-label': 'Daily value', onchange: (e) => keep({ value: +e.target.value }) }, [[0, 'Any daily value'], [1e8, 'Over ₹10 cr a day'], [1e9, 'Over ₹100 cr a day'], [5e9, 'Over ₹500 cr a day']].map(([v, t]) => h('option', { value: v, selected: v === view.value }, t)));
   q.addEventListener('input', () => keep({ q: q.value }));
   function apply() {
     const s = view.q.trim().toUpperCase();
-    shown = all.filter((r) => (view.group === 'all' || (view.group === 'watch' ? prefs.watch.includes(r.symbol) : r.studied)) && (!s || r.symbol.includes(s) || r.name.toUpperCase().includes(s)) && (view.flags === 'all' || (view.flags === 'clean') === !r.flags.length) && (r.turnover_median ?? 0) >= view.value);
-    const k = view.sort, sign = view.up ? 1 : -1; shown.sort((a, b) => (a[k] ?? null) === null ? 1 : (b[k] ?? null) === null ? -1 : sign * (typeof a[k] === 'string' ? a[k].localeCompare(b[k]) : a[k] - b[k]));
+    shown = all.filter((r) => (view.group === 'all' || (view.group === 'watch' ? prefs.watch.includes(r.symbol) : r.studied)) && (!s || r.symbol.includes(s) || r.name.toUpperCase().includes(s)) && (view.flags === 'all' || (view.flags === 'signal' ? !!r.signal : (view.flags === 'clean') === !r.flags.length)) && (r.turnover_median ?? 0) >= view.value);
+    const k = view.sort, sign = view.up ? 1 : -1; if (k === 'signal') shown.sort((a, b) => sign * (!a.signal - !b.signal) * -1 || a.turnover_rank - b.turnover_rank); else shown.sort((a, b) => (a[k] ?? null) === null ? 1 : (b[k] ?? null) === null ? -1 : sign * (typeof a[k] === 'string' ? a[k].localeCompare(b[k]) : a[k] - b[k]));
     count.textContent = `${whole(shown.length)} shares`; header(); scroll.scrollTop = 0; rows();
   }
   function header() {
@@ -169,9 +144,9 @@ export function scannerPage(page) {
   const pick = h('button', { class: 'btn', onclick: () => menu(pick, Object.entries(COLUMNS).map(([k, [t, , hint]]) => h('label', { title: hint }, h('input', { type: 'checkbox', checked: columns().includes(k), onchange: (e) => { save({ columns: Object.keys(COLUMNS).filter((c) => (c === k ? e.target.checked : columns().includes(c))) }); header(); rows(); } }), t))) }, icon('columns'), 'Columns');
   const views = h('button', { class: 'btn', onclick: () => { const name = h('input', { placeholder: 'Name this view', 'aria-label': 'View name' }); const keepIt = () => { if (!name.value.trim()) return; save({ views: { ...prefs.views, [name.value.trim()]: { view, columns: columns() } } }); toast('View saved'); document.querySelector('.shade')?.click(); }; name.addEventListener('keydown', (e) => e.key === 'Enter' && keepIt());
     menu(views, h('div', { class: 'text', style: { display: 'flex', gap: '6px' } }, name, h('button', { class: 'btn', style: { width: 'auto' }, onclick: keepIt }, 'Save')), Object.entries(prefs.views).map(([n, v]) => h('div', { style: { display: 'flex' } }, h('button', { onclick: () => { save({ scan: v.view, columns: v.columns }); document.querySelector('.shade')?.click(); scannerPage(page); } }, n), h('button', { style: { width: 'auto' }, 'aria-label': `Delete ${n}`, onclick: (e) => { const rest = { ...prefs.views }; delete rest[n]; save({ views: rest }); e.currentTarget.parentElement.remove(); } }, icon('close'))))); } }, 'Saved views');
-  const out = h('button', { class: 'btn', title: 'For your own use. NSE doesn’t allow passing its prices on.', onclick: () => { const keys = ['symbol', 'name', ...columns()], cell = (v) => { const t = String(v ?? ''); return /[",\n]/.test(t) || /^[=+@-]/.test(t) && Number.isNaN(+t) ? `"${t.replace(/"/g, '""')}"` : t; }; keepFile(`tradevex-${when.dataset.day}.csv`, [keys.concat('warnings').join(','), ...shown.map((r) => [...keys.map((k) => cell(r[k])), cell(r.flags.join('; '))].join(','))].join('\n')); } }, icon('file'), 'Save CSV');
+  const out = h('button', { class: 'btn', title: 'For your own use. NSE doesn’t allow passing its prices on.', onclick: () => { const keys = ['symbol', 'name', ...columns()], cell = (v) => { const t = String(v ?? ''); return /[",\n]/.test(t) || /^[=+@-]/.test(t) && Number.isNaN(+t) ? `"${t.replace(/"/g, '""')}"` : t; }; keepFile(`tradevex-${when.dataset.day}.csv`, [keys.concat('warnings').join(','), ...shown.map((r) => [...keys.map((k) => cell(k === 'signal' ? r.signal?.strategy : r[k])), cell(r.flags.join('; '))].join(','))].join('\n')); } }, icon('file'), 'Save CSV');
   page.replaceChildren(h('div', { class: 'scan' }, h('div', { class: 'top' }, h('h1', {}, 'Scanner'), count, when, h('div', { class: 'right' }, views, pick, out)), h('div', { class: 'filters' }, group, q, checks, value), note_, scroll)); scroll.append(bones(14));
-  shares().then((d) => { all = d.rows; when.dataset.day = d.date; when.replaceChildren(fresh(d.fresh, d.date)); note_.replaceChildren(note('info', d.notice)); scroll.replaceChildren(h('table', { class: 'table' }, h('caption', { class: 'skip' }, 'NSE shares'), h('thead', {}, head), body)); apply(); }).catch((e) => scroll.replaceChildren(empty('Shares couldn’t load', e.message, h('button', { class: 'btn', onclick: () => scannerPage(page) }, 'Try again'))));
+  Promise.all([shares(), deskData().then(bySymbol).catch(() => new Map())]).then(([d, found]) => { all = d.rows.map((r) => ({ ...r, signal: found.get(r.symbol) })); when.dataset.day = d.date; when.replaceChildren(fresh(d.fresh, d.date)); note_.replaceChildren(note('info', d.notice)); scroll.replaceChildren(h('table', { class: 'table' }, h('caption', { class: 'skip' }, 'NSE shares'), h('thead', {}, head), body)); apply(); }).catch((e) => scroll.replaceChildren(empty('Shares couldn’t load', e.message, h('button', { class: 'btn', onclick: () => scannerPage(page) }, 'Try again'))));
   return () => resized.disconnect();
 }
 function inspect(r) {
@@ -186,6 +161,7 @@ export function companyPage(page, symbol = prefs.symbol) {
   const title = (t, right) => h('header', {}, h('h2', {}, t), right && h('div', { class: 'right' }, right));
   page.replaceChildren(head, h('div', { class: 'grid c21' }, h('section', { class: 'panel' }, title('Price', h('a', { href: `#/market/${encodeURIComponent(symbol)}` }, 'Open full chart')), box), h('section', { class: 'panel' }, title('Measured', 'NSE files'), figures)), h('div', { class: 'grid c21' }, h('section', { class: 'panel' }, title('Quarterly results', 'Yahoo, unofficial'), h('div', { class: 'flush' }, profile)), h('section', { class: 'panel' }, title('About'), h('div', { class: 'body' }, about))), h('div', { class: 'grid c21' }, h('section', { class: 'panel' }, title('Dividends, splits and bonuses', 'NSE bulletins'), actions), h('section', { class: 'panel' }, title('TradeVex records'), h('div', { class: 'body' }, paper))));
   const load = () => { chart.say(h('div', { style: { width: '240px' } }, bones(4))); api('candles', { symbol, frame: '1D' }, { fresh: 600000 }).then((d) => chart.set({ candles: d.candles, actions: d.actions, span: 260 })).catch((e) => chart.say(empty('No daily prices', e.message))); }; load();
+  deskData().then((d) => { const mine = d.rows.filter((r) => r.symbol === symbol && r.trade !== 'missed'), on = mine.find(live); const mark = () => (chart.bars.length ? (chart.trades(chartMarks(mine)), chart.change({ levels: on ? chartLevels(on) : null })) : setTimeout(mark, 400)); if (mine.length) mark(); if (on) head.append(h('a', { href: `#/signals/${encodeURIComponent(on.id)}` }, signalChip(on))); }).catch(() => {});
   const main = api('company', { symbol }, { fresh: 600000 });
   main.then((d) => head.append(h('span', { class: 'soft' }, d.name), h('span', { style: { 'font-size': '16.5px', 'font-weight': 600 } }, price(d.close)), change(d.change), fresh(d.fresh, d.date))).catch(() => {});
   head.append(h('div', { class: 'right', style: { order: 9 } }, h('a', { class: 'btn', href: `#/quant/${encodeURIComponent(symbol)}` }, 'Quant terminal'), h('a', { class: 'btn', href: `#/risk/${encodeURIComponent(symbol)}` }, 'Plan size'), h('button', { class: 'btn', onclick: () => askClaude(symbol) }, icon('claude'), 'Ask Claude')));

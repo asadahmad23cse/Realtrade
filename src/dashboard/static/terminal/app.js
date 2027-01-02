@@ -1,9 +1,11 @@
-import { h, api, prefs, save, icon, tag, day, price, change, moment, closeLayer, openLayer, menu, empty, layer } from './core.js';
-import { overviewPage, marketPage, quantPage, scannerPage, companyPage, openShare, go, shares } from './pages-market.js';
+import { h, api, prefs, save, icon, tag, day, price, change, moment, closeLayer, openLayer, menu, empty, layer, toast } from './core.js';
+import { overviewPage } from './overview.js';
+import { signalsPage } from './signals.js';
+import { marketPage, quantPage, scannerPage, companyPage, openShare, go, shares } from './pages-market.js';
 import { portfolioPage, riskPage, experimentPage, researchPage, journalPage, systemPage, settingsPage } from './pages-work.js';
 import { claudePage } from './claude.js';
 
-const PAGES = [['Workspace'], ['overview', 'Overview', overviewPage], ['market', 'Market', marketPage], ['quant', 'Quant terminal', quantPage], ['scanner', 'Scanner', scannerPage], ['Intelligence'], ['company', 'Company', companyPage], ['claude', 'Claude', claudePage], ['Paper trading'], ['portfolio', 'Paper account', portfolioPage], ['risk', 'Risk', riskPage], ['Research'], ['experiment', 'Results experiment', experimentPage], ['lab', 'Research lab', researchPage], ['journal', 'Journal', journalPage], ['System'], ['system', 'Data and health', systemPage], ['settings', 'Settings', settingsPage]];
+const PAGES = [['Workspace'], ['overview', 'Overview', overviewPage], ['signals', 'Signals & Trades', signalsPage], ['market', 'Market', marketPage], ['quant', 'Quant terminal', quantPage], ['scanner', 'Scanner', scannerPage], ['Intelligence'], ['company', 'Company', companyPage], ['claude', 'Claude', claudePage], ['Paper trading'], ['portfolio', 'Paper account', portfolioPage], ['risk', 'Risk', riskPage], ['Research'], ['experiment', 'Results experiment', experimentPage], ['lab', 'Research lab', researchPage], ['journal', 'Journal', journalPage], ['System'], ['system', 'Data and health', systemPage], ['settings', 'Settings', settingsPage]];
 const real = PAGES.filter((p) => p.length > 1), $ = (id) => document.getElementById(id);
 let leave = null, status = null;
 
@@ -13,7 +15,7 @@ function route() {
   if (!entry) { history.replaceState(null, '', `#/${real.some((p) => p[0] === prefs.start) ? prefs.start : 'overview'}`); return route(); }
   $('tape').hidden = id === 'overview'; closeLayer(); leave?.(); leave = null; const page = $('page'); page.scrollTop = 0; document.title = `${entry[1]} · TradeVex`;
   for (const a of document.querySelectorAll('.nav-item[href]')) if (a.hash === `#/${id}`) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
-  const symbol = arg ? decodeURIComponent(arg).toUpperCase() : undefined;
+  const symbol = arg ? (id === 'signals' ? decodeURIComponent(arg) : decodeURIComponent(arg).toUpperCase()) : undefined;
   leave = (id === 'settings' ? settingsPage(page, { apply, pages: real }) : entry[2](page, symbol)) || null; return undefined;
 }
 
@@ -38,12 +40,17 @@ async function refresh() {
     $('phase').replaceChildren(tag(tone, h('span', {}, 'NSE ', h('b', {}, m.label.toLowerCase())))); $('phase').title = `Next open: ${moment(m.next_open)}`;
     const used = status.sources.filter((s) => s.date || s.state === 'loading' || s.state === 'unavailable').slice(0, 2), worst = ['unavailable', 'stale', 'loading', 'delayed', 'eod'].map((s) => used.find((x) => x.state === s)).find(Boolean);
     $('data').replaceChildren(tag({ unavailable: 'critical', stale: 'warning', loading: 'off', delayed: 'info', eod: 'good' }[worst?.state], worst ? { unavailable: 'Data missing', stale: `Data ${worst.label}`, loading: 'Loading data', delayed: 'Delayed prices', eod: `Prices to ${day(worst.date)}` }[worst.state] : 'No data'));
-    $('alerts').replaceChildren(icon('bell'), status.alerts.length ? h('span', { class: 'count' }, status.alerts.length) : ''); $('alerts').setAttribute('aria-label', `${status.alerts.length} alerts`);
+    const unread = status.events.filter((e) => e.at > prefs.seen), n = status.alerts.length + unread.length; $('alerts').replaceChildren(icon('bell'), n ? h('span', { class: 'count' }, n) : ''); $('alerts').setAttribute('aria-label', `${status.alerts.length} alerts, ${unread.length} new events`); announce(unread);
     return used.some((s) => s.state === 'loading');
   } catch { $('data').replaceChildren(tag('critical', 'Server not answering')); status = null; return true; }
 }
 const sources = (at) => status && menu(at, h('div', { class: 'text' }, 'No live prices are connected. Each source keeps its own date.'), status.sources.map((s) => h('button', { onclick: () => go('system') }, h('span', { style: { flex: 1 } }, s.name), tag({ delayed: 'info', eod: 'good', stale: 'warning', unavailable: 'critical' }[s.state] || 'off', s.date ? `${day(s.date)}` : s.label))));
-const alerts = (at) => status && menu(at, status.alerts.length ? status.alerts.map((a) => h('button', { onclick: () => go(a.page) }, h('div', {}, tag(a.level, a.text), h('div', { class: 'faint', style: { 'max-width': '320px' } }, a.detail)))) : empty('No alerts'), h('button', { onclick: () => go(status.next_action.page) }, h('div', {}, tag('info', `Next: ${status.next_action.text}`), status.next_action.when && h('div', { class: 'faint' }, moment(status.next_action.when)))));
+/** Desktop notices for new signals and trades, only after a person turned them on. */
+let told = null;
+function announce(unread) { const fresh = unread.filter((e) => told && !told.has(e.id)); told = new Set(unread.map((e) => e.id)); if (prefs.notify && 'Notification' in window && Notification.permission === 'granted') for (const e of fresh.slice(0, 3)) { const n = new Notification(`TradeVex: ${e.text}`, { body: `${e.detail}. Paper only.`, tag: e.id }); n.onclick = () => { focus(); go(e.signal ? `signals/${encodeURIComponent(e.signal)}` : 'signals'); }; } }
+const notices = () => h('label', {}, h('input', { type: 'checkbox', checked: prefs.notify, onchange: async (e) => { const box = e.target, on = box.checked && 'Notification' in window && await Notification.requestPermission() === 'granted'; if (box.checked && !on) toast('The browser didn’t allow notifications'); box.checked = on; save({ notify: on }); } }), 'Desktop notices for signals and trades');
+const happened = () => { const since = prefs.seen; if (status.events.length) save({ seen: status.events[0].at }); setTimeout(refresh, 0); return status.events.slice(0, 6).map((e) => h('button', { class: e.at > since ? 'unread' : '', onclick: () => go(e.signal ? `signals/${encodeURIComponent(e.signal)}` : 'signals') }, h('div', {}, e.text, h('div', { class: 'faint' }, `${e.detail} · ${moment(e.at)}`)))); };
+const alerts = (at) => status && menu(at, status.alerts.length ? status.alerts.map((a) => h('button', { onclick: () => go(a.page) }, h('div', {}, tag(a.level, a.text), h('div', { class: 'faint', style: { 'max-width': '320px' } }, a.detail)))) : empty('No alerts'), h('button', { onclick: () => go(status.next_action.page) }, h('div', {}, tag('info', `Next: ${status.next_action.text}`), status.next_action.when && h('div', { class: 'faint' }, moment(status.next_action.when)))), ...happened(), notices());
 
 function palette() {
   if (document.querySelector('.palette')) return;

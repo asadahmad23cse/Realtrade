@@ -242,6 +242,15 @@ portfolio:
   initial_capital: 100000.0
   risk_free_rate: 0.05
 
+# Paper signals, scanned after each close while TradeVex is open (docs/signals.md).
+signals:
+  automatic: true
+
+# Direct questions to Claude cost money. Off: copy the question and paste the answer.
+claude:
+  automatic: false
+  daily_calls: 2
+
 market_hours:
   nse:
     open: "09:15"

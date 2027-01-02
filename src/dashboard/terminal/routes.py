@@ -1,13 +1,18 @@
-"""Web addresses of the terminal. Every one is GET: no page can place, register or change anything."""
+"""
+Web addresses of the terminal. Pages read with GET. The few POST addresses add to the paper record only: scan now, open
+or close a manual paper trade, and save or ask for Claude's view. None can reach a broker or change a limit.
+"""
 
 from __future__ import annotations
 
 import logging
 import threading
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
 
 from src.dashboard.terminal import quant
 from src.dashboard.terminal.nse import NoData
@@ -33,6 +38,8 @@ def warm() -> None:
             logger.warning("NSE daily files: %s", error)
     threading.Thread(target=work, daemon=True).start()
     threading.Thread(target=quant.ready, daemon=True).start()
+    if (terminal.config.get("signals") or {}).get("automatic", True):
+        terminal.desk.keep_running()
 
 
 def page() -> HTMLResponse:
@@ -141,3 +148,83 @@ def assistant():
 @router.get("/api/terminal/system")
 def system():
     return terminal.system()
+
+
+# ---- signals and paper trades ----
+
+def own_page(request: Request) -> None:
+    """Only TradeVex's own pages may write. Another website can't set this header, and its origin differs."""
+    origin = request.headers.get("origin")
+    if request.headers.get("x-tradevex") != "1" or (origin and urlsplit(origin).netloc != request.headers.get("host")):
+        raise HTTPException(403, "This can only be done from a TradeVex page")
+
+
+WRITE = [Depends(own_page)]
+KIND = Field(pattern="^(signals|brief)$")
+
+
+class Trade(BaseModel):
+    symbol: str = Field(pattern=r"^[A-Z0-9&-]{1,20}$")
+    stop: float | None = Field(None, gt=0, lt=1e7)
+    target: float | None = Field(None, gt=0, lt=1e7)
+    hold: int | None = Field(None, ge=1, le=250)
+    risk: float = Field(0.5, ge=0.05, le=5)
+    note: str = Field("", max_length=500)
+
+
+class Key(BaseModel):
+    id: str = Field(min_length=5, max_length=80)
+
+
+class Answer(BaseModel):
+    kind: str = KIND
+    text: str = Field(min_length=2, max_length=60_000)
+
+
+class Question(BaseModel):
+    kind: str = KIND
+
+
+@router.get("/api/terminal/desk")
+def desk():
+    return _answer(terminal.signal_desk)
+
+
+@router.get("/api/terminal/desk/signal")
+def desk_signal(id: str = Query(min_length=5, max_length=80)):
+    return _answer(terminal.desk.detail, id)
+
+
+@router.get("/api/terminal/desk/question")
+def desk_question(kind: str = Query(pattern="^(signals|brief)$")):
+    return {"text": _answer(terminal.desk.question, kind)}
+
+
+@router.get("/api/terminal/desk/preview")
+def desk_preview(symbol: str = SYMBOL, stop: float | None = None, target: float | None = None, hold: int | None = None, risk: float = 0.5):
+    return _answer(terminal.desk.preview, symbol, stop, target, hold, risk)
+
+
+@router.post("/api/terminal/desk/scan", dependencies=WRITE)
+def desk_scan():
+    return terminal.desk.run(again=True)
+
+
+@router.post("/api/terminal/desk/trade", dependencies=WRITE)
+def desk_trade(trade: Trade):
+    return _answer(terminal.desk.open_trade, trade.symbol, trade.stop, trade.target, trade.hold, trade.risk, trade.note)
+
+
+@router.post("/api/terminal/desk/close", dependencies=WRITE)
+def desk_close(key: Key):
+    return _answer(terminal.desk.close_trade, key.id)
+
+
+@router.post("/api/terminal/desk/answer", dependencies=WRITE)
+def desk_answer(answer: Answer):
+    return _answer(terminal.desk.save_answer, answer.kind, answer.text)
+
+
+@router.post("/api/terminal/desk/ask", dependencies=WRITE)
+def desk_ask(question: Question):
+    return _answer(terminal.desk.ask_claude, question.kind)

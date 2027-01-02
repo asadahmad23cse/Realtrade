@@ -118,12 +118,12 @@ class AssistantTests(TerminalCase):
         _, answers = self.call(*TOOLS.items())
         found = {name: json.loads(a.content[0].text) for name, a in zip(TOOLS, answers)}
         self.assertFalse(found["app_health"]["live_trading"])
-        self.assertEqual((found["research_summary"]["trials"], found["research_summary"]["plans"]), (90, 1))
+        self.assertEqual((found["research_summary"]["trials"], found["research_summary"]["plans"]), (93, 2))
         self.assertEqual(found["study_trials"]["rows"][0]["params"]["rule"], "broad_equal_weight")
         self.assertEqual(found["experiment_status"]["state"], "not registered")
         self.assertEqual({name: a.get("withheld_fields", []) for name, a in found.items()}, {name: [] for name in TOOLS})
         self.assertEqual(found["research_summary"]["studies_without_approved_wording"], 0)
-        self.assertEqual(len(found["risk_and_paper_account"]["risk"]["limits"]), 5)
+        self.assertEqual(len(found["risk_and_paper_account"]["risk"]["limits"]), 6)
 
     def test_unlisted_fields_never_leave(self) -> None:
         _, answers = self.call(*TOOLS.items(), read=lambda page: poison(self.app(page)))

@@ -1,18 +1,23 @@
-"""Puts together what each terminal page shows. Reads only: nothing here can trade, register or change a limit."""
+"""Puts together what each terminal page shows. Nothing here can reach a broker, register an experiment or change a limit."""
 
 from __future__ import annotations
 
 import json
 import math
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+
+import pandas as pd
 
 from research import results_drift as experiment
 from src.dashboard import experiment_status
 from src.dashboard.terminal import clock, quant
 from src.dashboard.terminal.nse import NoData, Nse
 from src.dashboard.terminal.yahoo import INDICES, SECTORS, Yahoo, newest
+from src.desk.desk import AUTO, Desk
+from src.desk.ledger import PATH as LEDGER, Ledger
+from src.desk.prices import Feed
 from src.execution.broker import LIVE_TRADING_ENABLED
 from src.experiment.journal import JournalError
 from src.experiment.results_drift import DESIGN
@@ -22,11 +27,10 @@ from src.risk.india_charges import IST, delivery_charges
 from src.risk.kelly import PortfolioRiskGuard
 
 NO_TRADES = "No paper trades yet"
+REPLAY = Path("research_log/signal_replay.json")  # written by research/signal_replay.py
 MISSING_PAPER = [
     ("Cash and settlement", "The account tracks percentages. It doesn't keep a rupee cash balance or next-day settlement."),
-    ("Manual paper orders", "Trades can only come from the signal engine, which has no validated rule to run."),
     ("Partial fills", "The simulator can model them, but the paper account doesn't store them."),
-    ("Comparison with Nifty 500", "Needs daily account values. They start with the first trade."),
 ]
 # What the journal page may show of each kind of record. Reactions, strong or weak groups, scores and returns are
 # deliberately absent: with a company's name beside them, anyone could look up the price and defeat the blinding.
@@ -47,13 +51,14 @@ JOURNAL_TEXT = {
 
 class Terminal:
     def __init__(self, nse: Nse | None = None, yahoo: Yahoo | None = None, now=None, journal: Path | None = None, heads: Path | None = None,
-                 log: Path | None = None):
+                 log: Path | None = None, ledger: Path | None = None):
         self.nse, self.yahoo = nse or Nse(), yahoo or Yahoo()
         self.now = now or (lambda: datetime.now(IST))
         self._journal, self._heads, self._log = journal, heads, log
         self.store = self.portfolio_tracker = None
         self.config: dict = {}
         self._studies: dict = {}
+        self.desk = Desk(Feed(self.nse, self.yahoo), Ledger(ledger or LEDGER), now=self.now, names=self.names)
 
     @property
     def journal(self) -> Path:
@@ -61,6 +66,7 @@ class Terminal:
 
     def connect(self, store, portfolio, config: dict) -> None:
         self.store, self.portfolio_tracker, self.config = store, portfolio, config
+        self.desk.config = config
 
     def names(self) -> dict[str, str]:
         listed = (self.config.get("watchlist") or {}).get("indian_stocks") or []
@@ -73,7 +79,7 @@ class Terminal:
         now = self.now()
         sources = self.sources()
         return {"now": now.isoformat(), "market": clock.market(now), "mode": "paper", "live_trading": LIVE_TRADING_ENABLED,
-                "sources": sources, "alerts": self.alerts(sources), "next_action": self.routine()["next"]}
+                "sources": sources, "alerts": self.alerts(sources), "next_action": self.routine()["next"], "events": self.desk.events()}
 
     def sources(self) -> list[dict]:
         now, yahoo = self.now(), self.yahoo
@@ -86,9 +92,9 @@ class Terminal:
         nse_state = clock.freshness(day, now) if day else {"state": "loading" if has_files else "unavailable", "label": "Loading" if has_files else "No files", "behind": None}
         found = experiment_status._load(experiment_status.UPSTOX_CHECK)
         return [
-            {"id": "nse", "name": "NSE daily files", "use": "Scanner, daily charts, breadth, corporate actions", **nse_state, "date": day.isoformat() if day else None,
+            {"id": "nse", "name": "NSE daily files", "use": "Scanner, daily charts, corporate actions", **nse_state, "date": day.isoformat() if day else None,
              "note": "Saved files. Automatic updates are off: NSE's terms need written permission first."},
-            {"id": "yahoo", "name": "Yahoo Finance", "use": "Indices, intraday charts, company profiles", **yahoo_state,
+            {"id": "yahoo", "name": "Yahoo Finance", "use": "Indices, intraday charts, company profiles, and days after the last NSE file", **yahoo_state,
              "date": newest(prices).isoformat() if prices else None, "last_success": yahoo.last_success.isoformat(timespec="seconds") if yahoo.last_success else None,
              "error": yahoo.last_error, "note": "Unofficial and delayed. Never used by the experiment."},
             {"id": "upstox", "name": "Upstox", "use": "The experiment's prices and corporate actions", "state": "off" if not found else "checked",
@@ -96,8 +102,8 @@ class Terminal:
              "note": "Needs your read-only token and your approval. It can't place orders."},
             {"id": "results", "name": "Results announcements", "use": "Exact publication times for the experiment", "state": "off", "label": "No source", "date": None,
              "note": "Needs a licensed feed, or times you copy by hand from the exchange."},
-            {"id": "claude", "name": "Claude", "use": "Scoring filings", "state": "off", "label": "Not connected here", "date": None,
-             "note": "Optional read-only link, set up in Claude (docs/claude.md). It never passes on prices. This app can't see whether it is in use."},
+            {"id": "claude", "name": "Claude", "use": "Assessing signals, scoring filings", "state": "off", "label": "Direct questions on" if self.desk.claude_state()["ready"] else "Copy and paste", "date": None,
+             "note": "Assesses signals when you ask it. It gets share names and rules, never prices or your account. " + self.desk.claude_state()["text"]},
         ]
 
     def alerts(self, sources: list[dict]) -> list[dict]:
@@ -109,6 +115,11 @@ class Terminal:
                 found.append({"level": "critical", "text": f"{source['name']}: {source['label']}", "detail": source["note"], "page": "system"})
             if source.get("error") and not source.get("last_success"):
                 found.append({"level": "warning", "text": f"{source['name']} isn't answering", "detail": source["error"]["message"], "page": "system"})
+        record = self.desk.integrity()
+        if record["state"] == "problem":
+            found.append({"level": "critical", "text": "The signal record was changed", "detail": record["text"], "page": "signals"})
+        if self.desk.state["problem"]:
+            found.append({"level": "warning", "text": "The signal scan isn't complete", "detail": self.desk.state["problem"], "page": "signals"})
         study = self.experiment()
         if study["state"] == "problem":
             found.append({"level": "critical", "text": "Results experiment stopped", "detail": study["message"], "page": "experiment"})
@@ -166,10 +177,59 @@ class Terminal:
         movers = sorted(rows, key=lambda r: r["change"])
         busy = sorted((r for r in rows if r["relative_volume"]), key=lambda r: -r["relative_volume"])
         short = lambda items: [{k: r[k] for k in keep} for r in items[:6]]  # noqa: E731
-        return {"date": loaded["date"].isoformat(), "fresh": clock.freshness(loaded["date"], now), "breadth": self.nse.breadth(),
+        day, breadth = loaded["date"], self.nse.breadth()
+        newer = self.newest_day()
+        if newer:
+            day, breadth = newer["date"], newer["breadth"]
+            rows = [{**r, **newer["rows"][r["symbol"]]} for r in rows if r["symbol"] in newer["rows"]]
+            movers = sorted(rows, key=lambda r: r["change"])
+            busy = sorted((r for r in rows if r["relative_volume"]), key=lambda r: -r["relative_volume"])
+        largest = sorted((r for r in rows if r["turnover_median"]), key=lambda r: -r["turnover_median"])[:90]
+        return {"date": day.isoformat(), "fresh": clock.freshness(day, now), "source": "Yahoo, day after the NSE files" if newer else "NSE files", "breadth": breadth,
+                "map": [[r["symbol"], r["name"], r["change"], r["turnover_median"]] for r in largest],
                 "gainers": short(movers[::-1]), "losers": short(movers), "active": short(busy),
                 "coming": self.nse.coming_actions(now.astimezone(IST).date(), {r["symbol"] for r in rows})[:12],
                 "portfolio": self.portfolio(), "experiment": self.experiment(), "routine": self.routine()}
+
+    def newest_day(self) -> dict | None:
+        """The studied shares on a day after the newest NSE file, from the prices the signal desk read. None when there is no such day."""
+        panel = self.desk.feed.loaded
+        if panel is None or panel.nse_to is None or panel.days[-1].date() <= panel.nse_to:
+            return None
+        table = self.nse.load()["table"]
+        names = [s for s in table.loc[table["turnover_rank"] <= DESIGN["universe_size"], "symbol"] if s in panel.prices["close"]]
+        close, volume = panel.prices["close"][names], panel.prices["volume"][names]
+        held = close.ffill(limit=5)
+        change = close / held.shift(1) - 1
+        last, moved = change.iloc[-1].dropna(), change.tail(60)
+        normal = volume.iloc[-21:-1].median()
+        year = held.shift(1).tail(252)
+        average = held.tail(200).mean()
+        up = (moved > 0).sum(axis=1) / moved.notna().sum(axis=1)
+        now = close.iloc[-1]
+        return {"date": panel.days[-1].date(),
+                "rows": {s: {"close": float(now[s]), "change": float(v), "relative_volume": float(volume[s].iloc[-1] / normal[s]) if normal[s] else None} for s, v in last.items()},
+                "breadth": {"companies": len(last), "up": int((last > 0).sum()), "down": int((last < 0).sum()), "flat": int((last == 0).sum()),
+                            "above_200": float((now > average)[now.notna()].mean()), "new_highs": int((now > year.max()).sum()), "new_lows": int((now < year.min()).sum()),
+                            "median_change": float(last.median()), "history": [[int(t.timestamp()), round(float(v), 4)] for t, v in up.items()]}}
+
+    def newer_bars(self, symbol: str) -> list[list]:
+        """Daily bars after the NSE files, which the signal desk already read. None after a split, because older bars would no longer fit."""
+        panel = self.desk.feed.loaded
+        if panel is None or panel.nse_to is None or symbol not in panel.prices["close"]:
+            return []
+        old = panel.prices["close"][symbol].get(pd.Timestamp(panel.nse_to))
+        if old is None or not abs(old / self.nse.row(symbol)["close"] - 1) < 0.01:
+            return []
+        rows = pd.DataFrame({n: panel.prices[n][symbol] for n in ("open", "high", "low", "close", "volume")}).loc[pd.Timestamp(panel.nse_to):].iloc[1:].dropna()
+        return [[int(t.timestamp()), *(round(float(x), 2) for x in row)] for t, row in zip(rows.index, rows.to_numpy())]
+
+    def signal_desk(self) -> dict:
+        """The Signals & Trades workspace, with the old replay beside the new record, clearly apart."""
+        line = self.yahoo.benchmark().get("line") or []
+        found = self.desk.summary([[pd.Timestamp(t, unit="s").date().isoformat(), v] for t, v in line])
+        replay = json.loads(REPLAY.read_text(encoding="utf-8")) if REPLAY.exists() else None
+        return {**found, "replay": replay, "proven": self.proven()}
 
     # ---- shares --------------------------------------------------------------------------------------------
 
@@ -183,8 +243,10 @@ class Terminal:
         if frame in ("1D", "1W"):
             loaded = self.nse.load()
             bars = self.nse.candles(symbol, weekly=frame == "1W")
-            return {"symbol": symbol, "frame": frame, "candles": bars, "source": "NSE daily files, adjusted for splits and bonuses",
-                    "fresh": clock.freshness(loaded["date"], now), "date": loaded["date"].isoformat(), "actions": self.nse.company_actions(symbol), "error": None}
+            newer = self.newer_bars(symbol) if frame == "1D" else []
+            day = datetime.fromtimestamp(newer[-1][0], UTC).date() if newer else loaded["date"]
+            return {"symbol": symbol, "frame": frame, "candles": bars + newer, "source": "NSE daily files, adjusted for splits and bonuses" + (f". Yahoo after {loaded['date']:%d %b}" if newer else ""),
+                    "fresh": clock.freshness(day, now), "date": day.isoformat(), "actions": self.nse.company_actions(symbol), "error": None}
         answer = self.yahoo.candles(symbol, frame)
         if "error" in answer:
             return {"symbol": symbol, "frame": frame, "candles": [], "source": "Yahoo Finance", "fresh": clock.freshness(None, now), "actions": [],
@@ -236,8 +298,14 @@ class Terminal:
 
     def company(self, symbol: str) -> dict:
         loaded = self.nse.load()
-        row = self.nse.row(symbol)
-        return {**row, "name": self.names().get(symbol, ""), "date": loaded["date"].isoformat(), "fresh": clock.freshness(loaded["date"], self.now()),
+        row, day = self.nse.row(symbol), loaded["date"]
+        if newer := self.newer_bars(symbol):  # the day's own figures come from the same bar as the chart; longer measures stay with the files
+            opened, high, low, close, volume = newer[-1][1:]
+            before = newer[-2][4] if len(newer) > 1 else row["close"]
+            normal = row["volume"] / row["relative_volume"] if row["volume"] and row["relative_volume"] else None
+            day = datetime.fromtimestamp(newer[-1][0], UTC).date()
+            row |= {"open": opened, "high": high, "low": low, "close": close, "change": close / before - 1, "volume": volume, "turnover": close * volume, "relative_volume": volume / normal if normal else None}
+        return {**row, "name": self.names().get(symbol, ""), "date": day.isoformat(), "fresh": clock.freshness(day, self.now()),
                 "actions": self.nse.company_actions(symbol), "paper": [t for t in self.paper_history() if t["asset"].removesuffix(".NS") == symbol]}
 
     # ---- paper account and risk ----------------------------------------------------------------------------
@@ -249,7 +317,17 @@ class Terminal:
         return [{k: s.get(k) for k in keep} for s in self.store.get_recent_signals(limit=500) if s.get("asset_class") == "indian_stock" and s.get("signal") != "HOLD"]
 
     def portfolio(self) -> dict:
-        """Without a single trade, ratios and returns are unknown, not zero."""
+        """The automatic paper account, or the old engine's before the first scan. Without a single trade, returns are unknown, not zero."""
+        if self.desk.loading():
+            return {"connected": False, "message": "The prices of the paper trades are still being read", "missing": MISSING_PAPER, "positions": [], "orders": [], "trades": []}
+        if desk := self.desk.exposure(AUTO):
+            rows = [r for r in self.desk.rows() if r["origin"] == AUTO and r["trade"] == "accepted"]
+            over, line = [r for r in rows if r["status"] == "closed"], [p["value"] for p in desk["line"]]
+            traded, start, peak = any(r["entry"] for r in rows), self.desk.capital(), max(line, default=0.0)
+            return {"connected": True, "traded": traded, "message": None if traded else NO_TRADES, "starting_capital": start, "value": desk["equity"], "positions": desk["positions"],
+                    "invested_pct": sum(p["position_size_pct"] for p in desk["positions"]), "open_positions": len(desk["positions"]), "closed_trades": len(over), "daily_pnl_pct": desk["day"],
+                    "total_return_pct": 100 * (desk["equity"] / start - 1) if traded else None, "current_drawdown_pct": 100 * (1 - desk["equity"] / max(peak, start)) if traded else None,
+                    "win_rate": 100 * sum(r["net"] > 0 for r in over) / len(over) if over else None, "missing": MISSING_PAPER}
         tracker = self.portfolio_tracker
         if tracker is None:
             return {"connected": False, "message": "The paper account isn't loaded", "missing": MISSING_PAPER, "positions": [], "orders": [], "trades": []}
@@ -270,23 +348,28 @@ class Terminal:
         return self.config.get("risk") or {}
 
     def risk(self) -> dict:
-        account, limits = self.portfolio(), self.limits()
+        """The automatic paper account against its limits."""
+        account, limits, desk = self.portfolio(), self.limits(), self.desk.exposure(AUTO)
         positions = account["positions"]
         largest = max((p["position_size_pct"] for p in positions), default=0.0)
         daily = -(account.get("daily_pnl_pct") or 0.0)
 
+        loading = self.desk.loading()
+
         def row(name, current, limit, unit, meaning):
+            current = None if loading else current
             used = current / limit if limit and current is not None else None
             state = "unknown" if used is None else "breached" if used >= 1 else "near" if used >= 0.8 else "ok"
             return {"name": name, "current": current, "limit": limit, "unit": unit, "used": used, "state": state, "meaning": meaning}
         return {
-            "connected": account["connected"], "traded": account.get("traded", False),
+            "connected": account["connected"], "traded": account.get("traded", False), "loading": loading,
             "limits": [
                 row("Loss today", max(daily, 0.0) + 0.0, limits.get("max_daily_drawdown_pct"), "%", "At this loss, no new position opens that day."),
-                row("Open positions", len(positions), limits.get("max_open_positions"), "", "More positions are refused."),
+                row("Open or ordered", len(positions), limits.get("max_open_positions"), "", "More positions are refused."),
                 row("Largest position", largest, limits.get("max_position_size_pct"), "%", "No single share can take more of the account."),
                 row("Total in Indian shares", sum(p["position_size_pct"] for p in positions), limits.get("max_indian_exposure_pct"), "%", "The rest stays in cash."),
-                row("Likely worst day (95%)", None, limits.get("var_limit_pct"), "%", "Needs at least 60 days of account history."),
+                row("Likely bad day (1 in 20)", desk["var"] if desk else None, limits.get("var_limit_pct"), "%", "The loss today's holdings would have passed on 1 day in 20 over the last year."),
+                row("Average of those bad days", desk["tail"] if desk else None, limits.get("cvar_limit_pct"), "%", "How deep the worst 5% of days went on average."),
             ],
             "rules": [f"Shares that move together (correlation above {limits.get('correlation_threshold')}) can't both be held.",
                       "A second position in the same share is refused.", "These limits come from config.yaml. This page can't change them."],
@@ -383,8 +466,8 @@ class Terminal:
         return {"rows": rows[:limit], "total": len(rows), "integrity": state}
 
     def assistant(self) -> dict:
-        """The boundary of the read-only link in src/assistant/server.py. This app itself sends nothing."""
-        return {"connected": False, "message": "This page doesn't talk to Claude. Claude can read selected records through the optional read-only link (docs/claude.md).",
+        """What Claude may and may not do. The app itself sends nothing unless a person turned the direct questions on."""
+        return {"connected": False, "message": "Claude assesses signals when you ask it, and can read selected records through the optional read-only link (docs/claude.md).", "direct": self.desk.claude_state(),
                 "may_not": ["Place orders", "Change risk limits", "Change a registered experiment", "See hidden results", "See broker details"],
                 "sections": ["facts", "calculations", "statistics", "hypotheses", "interpretation", "contradicting", "missing"],
                 "required": ["sources with publication times", "model", "date", "uncertainty"], "never_sent": "Market prices. NSE doesn't allow passing them on, and Upstox hasn't confirmed it for AI assistants."}
@@ -407,5 +490,5 @@ class Terminal:
                 "files": {"years": [f.name[:4] for f in self.nse._files()], "companies": len(loaded["table"]) if loaded else None, "weekdays_without_data": gaps},
                 "quality": {"events": len(events), "latest": events[0]["timestamp"] if events else None,
                             "text": "From the old signal engine" if events else "None recorded"},
-                "jobs": "Nothing is scheduled. Each step is run by hand, on purpose."}
+                "jobs": "The signal scan runs by itself after 18:00 while TradeVex is open. The experiment's steps are run by hand, on purpose."}
 

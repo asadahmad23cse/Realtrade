@@ -17,6 +17,7 @@ from src.research import experiment_log
 MARKET_TEST = Path("research_log/console_signal.json")  # written by research/console_signal.py
 TITLES = {"india_selection": "Indian share selection rules", "india_selection_plan": "Plan for the share selection test",
           "model_scope": "One model per share or one shared model", "console_signal": "Quant terminal signal, all shares",
+          "signal_replay": "Automatic signal rules on old prices",
           "btc_single_input": "Bitcoin inputs, one at a time", "btc_walk_forward": "Bitcoin models, walk-forward"}
 LABELS = {"plan": "Plan", "failed": "Failed", "passed": "Passed", "pattern": "Pattern only", "unfinished": "Not finished", "unverified": "Can't verify",
           "unjudged": "No pass mark"}
@@ -86,7 +87,18 @@ def btc_walk_forward(rows: list[dict], everything: list[dict]) -> tuple[str, str
                                                 f"The strongest run has t {best['metrics']['net_t']:.1f} after costs. It needs its own planned test."), False
 
 
-RULES = {"india_selection": india_selection, "model_scope": model_scope, "console_signal": console_signal,
+def signal_replay(rows: list[dict], everything: list[dict]) -> tuple[str, str, bool]:
+    """These years were used before, so even a rule that does well here is only a pattern."""
+    final = {r["params"]["rule"]: r["metrics"] for r in rows if r["note"] == "final"}
+    if not final:
+        return "unfinished", "No final result.", False
+    good = [n for n, m in final.items() if m["ahead"] > 0 and m["t"] > 3 and m["ahead_to_2019"] > 0 and m["ahead_from_2020"] > 0]
+    best = max(final, key=lambda n: final[n]["t"])
+    return ("pattern" if good else "failed"), (f"{len(good)} of {len(final)} rules beat the average share after costs in 2013-2026. Strongest: {best}, {final[best]['ahead']:+.2%} a trade, "
+                                                f"t {final[best]['t']:.1f} (more than 3 needed). Only new signals can prove a rule."), False
+
+
+RULES = {"signal_replay": signal_replay, "india_selection": india_selection, "model_scope": model_scope, "console_signal": console_signal,
          "btc_single_input": btc_single_input, "btc_walk_forward": btc_walk_forward}
 
 

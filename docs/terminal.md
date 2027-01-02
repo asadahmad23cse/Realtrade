@@ -48,14 +48,14 @@ Left out from the old terminal: news and F&O, because no permitted source is con
 |---|---|---|
 | Saved NSE daily files | Scanner, daily and weekly charts, breadth, dividends and splits | No automatic updates until NSE gives written permission |
 | Yahoo Finance | Indices, intraday charts, quarterly figures | Unofficial and delayed. Never used by the experiment |
-| Paper account | Positions, risk | No rule has passed, so there are no trades |
+| Paper trades | Signals & Trades, paper account, risk | Two simulated accounts, automatic and your own. See [signals.md](signals.md) |
 | Experiment journal | Experiment page, journal | Opened read-only |
 
 Freshness is worked out from the newest price's own date, never from the connection. The word "live" is never used, because no licensed real-time feed is connected.
 
 ## Rules the code keeps
 
-- Every address under `/api/terminal/` only reads. No page can trade, register, or change a limit.
+- Addresses under `/api/terminal/` only read, except five under `desk/` that write to the paper record and accept only TradeVex's own pages. No page can place a real order, register, or change a limit.
 - Before a decision point the server withholds returns, reactions, strong or ordinary groups by company, and Claude's scores. A test gives the experiment large gains, then large losses, and checks that the answers it compares are identical.
 - Unknown is shown as "–", not zero.
 - The browser may load files only from this computer. There is no outside script.
@@ -75,4 +75,4 @@ Rupee cash balance and settlement, manual paper orders, stored partial fills, da
 
 ## Code
 
-`src/dashboard/terminal/` holds `clock.py` (hours, freshness), `nse.py`, `yahoo.py`, `quant.py` (the quant terminal's calculations), `service.py` (what each page shows) and `routes.py`. The pages are in `src/dashboard/static/terminal/`, with no build step. Tests: `python -m unittest tests.test_terminal tests.test_quant tests.test_verdicts tests.test_assistant`. Claude's read-only link is described in [claude.md](claude.md).
+`src/dashboard/terminal/` holds `clock.py` (hours, freshness), `nse.py`, `yahoo.py`, `quant.py` (the quant terminal's calculations), `service.py` (what each page shows) and `routes.py`. The pages are in `src/dashboard/static/terminal/`, with no build step. Tests: `python -m unittest tests.test_desk tests.test_terminal tests.test_quant tests.test_verdicts tests.test_assistant`. Claude's read-only link is described in [claude.md](claude.md).

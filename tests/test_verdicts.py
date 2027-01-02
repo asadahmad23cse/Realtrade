@@ -28,13 +28,13 @@ class VerdictTests(unittest.TestCase):
     def test_plans_and_repeats_are_not_trials(self) -> None:
         out = verdicts.summary(ROWS)
         self.assertEqual(out["records"], out["plans"] + out["trials"] + out["repeats"])
-        self.assertEqual((out["plans"], out["trials"], out["repeats"], out["passed"]), (1, 90, 19, []))
+        self.assertEqual((out["plans"], out["trials"], out["repeats"], out["passed"]), (2, 93, 19, []))
         plan = family(ROWS, "india_selection_plan")
         self.assertEqual((plan["state"], plan["trials"]), ("plan", 0))
 
     def test_every_recorded_study_is_judged(self) -> None:
         states = {f["id"]: f["state"] for f in verdicts.summary(ROWS)["families"]}
-        self.assertEqual(states, {"india_selection": "failed", "india_selection_plan": "plan", "model_scope": "failed", "console_signal": "failed",
+        self.assertEqual(states, {"india_selection": "failed", "india_selection_plan": "plan", "model_scope": "failed", "console_signal": "failed", "signal_replay": "failed",
                                   "btc_single_input": "pattern", "btc_walk_forward": "failed"})
 
     def test_share_rules_pass_only_by_the_written_plan(self) -> None:

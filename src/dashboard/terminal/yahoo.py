@@ -11,7 +11,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 
@@ -109,6 +109,7 @@ class Yahoo:
                     continue
                 out[ticker] = {"name": name, "value": float(closes.iloc[-1]), "change": float(closes.iloc[-1] / closes.iloc[-2] - 1),
                                "month": float(closes.iloc[-1] / closes.iloc[-22] - 1) if len(closes) > 22 else None,
+                               "low": float(closes.min()), "high": float(closes.max()),
                                "date": closes.index[-1].date().isoformat(), "source": source, "recent": [round(float(x), 2) for x in closes.tail(22)]}
             if not out:
                 raise Unavailable("Yahoo returned no index values")
@@ -124,6 +125,38 @@ class Yahoo:
             return {"candles": [[int(t.timestamp()), *(round(float(x), 2) for x in row)] for t, row in zip(bars.index, bars.to_numpy())],
                     "date": bars.index[-1].date().isoformat(), "last": bars.index[-1].isoformat()}
         return self._remember(("candles", symbol, frame), min(seconds, 120), make)
+
+    def daily(self, symbols: list[str], start: date, through: date) -> dict[str, pd.DataFrame]:
+        """
+        Daily bars of many NSE shares, adjusted for splits only, days by share. Raises when Yahoo has nothing.
+
+        A missing newest close is filled with the day's last 5-minute price, and marked in `estimated`.
+        """
+        tickers = [f"{s}.NS" for s in symbols]
+        options = {"progress": False, "auto_adjust": False, "group_by": "ticker", "timeout": 20}
+
+        def pick(frame: pd.DataFrame, name: str) -> pd.DataFrame:
+            return frame.xs(name, axis=1, level=1).rename(columns=lambda c: c.removesuffix(".NS")).astype(float)
+
+        with self._lock:
+            days = self._call("download", tickers, start=start.isoformat(), end=(through + timedelta(days=1)).isoformat(), interval="1d", actions=True, **options)
+            if days is None or days.empty:
+                raise Unavailable("Yahoo returned no daily prices")
+            days.index = pd.DatetimeIndex(days.index).tz_localize(None).normalize()
+            out = {name.lower(): pick(days, name) for name in ("Open", "High", "Low", "Close", "Volume")}
+            out["dividend"] = pick(days, "Dividends").fillna(0.0) if "Dividends" in days.columns.get_level_values(1) else out["close"] * 0.0
+            missing = out["close"].isna() & out["open"].notna() & out["high"].notna() & out["low"].notna()
+            out["estimated"] = missing & False
+            if missing.iloc[-1].any():
+                last = pick(self._call("download", tickers, period="5d", interval="5m", **options), "Close")
+                last = last.groupby(last.index.tz_convert(IST).date).last()
+                last.index = pd.DatetimeIndex(last.index)
+                found = last.reindex(index=out["close"].index, columns=out["close"].columns).where(missing).clip(out["low"], out["high"])
+                out["close"], out["estimated"] = out["close"].fillna(found), found.notna()
+        self.last_success = datetime.now(IST)
+        for name in ("open", "high", "low", "close", "volume"):
+            out[name] = out[name].where(out["close"].notna())
+        return out
 
     def benchmark(self) -> dict:
         def make() -> dict:

@@ -15,6 +15,7 @@ export function h(tag, props, ...children) {
 }
 
 const PATHS = {
+  signals: 'M3 17l5-6 4 3 8-9M15 5h5v5M3 21h18', plus: 'M12 5v14M5 12h14', play: 'M7 5l11 7-11 7z', down: 'M6 9l6 6 6-6', spark: 'M12 3l1.8 5.2L19 10l-5.200 1.800L12 17l-1.800-5.200L5 10l5.200-1.800z', lock: 'M6 11h12v9H6zM8.500 11V8a3.500 3.500 0 0 1 7 0v3',
   overview: 'M3 3h7v8H3zM14 3h7v5h-7zM14 12h7v9h-7zM3 15h7v6H3z', market: 'M6 4v3M6 15v5M4 7h4v8H4zM13 3v5M13 17v4M11 8h4v9h-4zM20 6v2M20 13v4M18 8h4v5h-4z',
   quant: 'M18 5H6l7 7-7 7h12', scanner: 'M3 5h18M6 12h12M10 19h4', company: 'M4 21V5l8-2v18M12 9l8 2v10M2 21h20M7.5 8v0M7.5 12v0M7.5 16v0M16 14.5v0M16 18v0', claude: 'M12 3v18M4.2 7.5l15.6 9M4.2 16.5l15.6-9',
   portfolio: 'M3 8h18v12H3zM8 8V5h8v3M3 13h18', risk: 'M12 3l8 3v6c0 4.5-3.2 7.6-8 9-4.8-1.4-8-4.5-8-9V6z', experiment: 'M9 3h6M10 3v6l-5.5 9.5A1.7 1.7 0 0 0 6 21h12a1.7 1.7 0 0 0 1.5-2.5L14 9V3M7.5 15h9',
@@ -33,17 +34,23 @@ export function icon(name) {
 
 // ---- data ----
 const kept = new Map();
+async function call(url, wait, options) {
+  let response;
+  try { response = await fetch(url, { ...options, signal: AbortSignal.timeout(wait) }); } catch { throw new Error("TradeVex isn't answering. Check that the server is still running."); }
+  const body = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(typeof body?.detail === 'string' ? body.detail : response.status === 422 ? 'Check the numbers you entered' : `The server had a problem (${response.status})`);
+  return body;
+}
+/** The only way a page writes. It can add to the paper record: scan, paper trade, Claude's view. */
+export async function send(action, body = {}) {
+  const answer = await call(`/api/terminal/desk/${action}`, 660000, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-TradeVex': '1' }, body: JSON.stringify(body) });
+  kept.clear(); return answer;
+}
 export async function api(name, params = {}, { fresh = 20000 } = {}) {
   const url = `/api/terminal/${name}${Object.keys(params).length ? `?${new URLSearchParams(params)}` : ''}`;
   const old = kept.get(url);
   if (old && performance.now() - old.at < fresh) return old.answer;
-  const answer = (async () => {
-    let response;
-    try { response = await fetch(url, { signal: AbortSignal.timeout(60000) }); } catch { throw new Error("TradeVex isn't answering. Check that the server is still running."); }
-    const body = await response.json().catch(() => null);
-    if (!response.ok) throw new Error(typeof body?.detail === 'string' ? body.detail : `The server had a problem (${response.status})`);
-    return body;
-  })();
+  const answer = call(url, 60000);
   kept.set(url, { at: performance.now(), answer });
   answer.catch(() => kept.delete(url));
   return answer;
@@ -52,7 +59,7 @@ export async function api(name, params = {}, { fresh = 20000 } = {}) {
 // ---- preferences, kept only in this browser ----
 const DEFAULTS = { density: 'comfortable', nav: 'open', start: 'overview', symbol: 'RELIANCE', frame: '1D', kind: 'candles', averages: [50, 200], compare: false, marks: true,
   quant: { bands: true, vwap: true, signals: true, levels: false, lower: 'rsi' }, quantTab: 'indicators', quantPanels: { left: true, side: true, foot: true }, quantSizes: {},
-  panels: { left: true, side: true, foot: true }, sizes: {}, watch: ['RELIANCE', 'HDFCBANK', 'TCS', 'INFY', 'ICICIBANK'], columns: null, views: {}, notes: {}, ticks: {}, capital: 100000 };
+  panels: { left: true, side: true, foot: true }, sizes: {}, watch: ['RELIANCE', 'HDFCBANK', 'TCS', 'INFY', 'ICICIBANK'], columns: null, views: {}, notes: {}, ticks: {}, capital: 100000, seen: '', notify: false, deskView: 'all', deskColumns: {}, heat: 'shares', hero: '1Y' };
 let saved = {};
 try { saved = JSON.parse(localStorage.getItem('tradevex') || '{}'); } catch { /* start clean */ }
 export const prefs = { ...DEFAULTS, ...saved };
@@ -80,7 +87,7 @@ const two = nf(2), zero = nf(0), one = nf(1);
 export const NONE = '–';
 export const price = (v) => (bad(v) ? NONE : two.format(v));
 export const whole = (v) => (bad(v) ? NONE : zero.format(v));
-export const rupees = (v, digits = 0) => (bad(v) ? NONE : `₹${nf(digits).format(v)}`);
+export const rupees = (v, digits = 0) => (bad(v) ? NONE : `${v < 0 ? '−' : ''}₹${nf(digits).format(Math.abs(v))}`);
 export const crore = (v) => (bad(v) ? NONE : `₹${(v >= 1e9 ? zero : one).format(v / 1e7)} cr`);
 export const lakh = (v) => (bad(v) ? NONE : v >= 1e7 ? `${two.format(v / 1e7)} cr` : v >= 1e5 ? `${two.format(v / 1e5)} L` : zero.format(v));
 export const percent = (v, digits = 2, sign = true) => (bad(v) ? NONE : `${v > 0 && sign ? '+' : v < 0 ? '−' : ''}${nf(digits).format(Math.abs(v * 100))}%`);
