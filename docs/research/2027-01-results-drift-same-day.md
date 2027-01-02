@@ -24,7 +24,7 @@ An earlier version of this page said S excluded every move before the announceme
 - `gap_seconds`: from the end of the earlier bar to publication, where a leak could be counted
 - `base_age_seconds`: the youngest and oldest the earlier price can be, since a bar doesn't show when its last trade happened
 - `missed_seconds`: from publication to the later start
-- `time_uncertainty_seconds`: 59 if the exchange's time shows no seconds, otherwise 0. The later start then waits for the next full minute.
+- `time_uncertainty_seconds`: 59 if the exchange's time was written without seconds (`13:00`), and 0 if it had them (`13:00:00`). With 59, the later start waits for the next full minute. The text is saved exactly as written.
 
 ## Rules
 
@@ -41,6 +41,22 @@ An earlier version of this page said S excluded every move before the announceme
 | Trade | Same as the main rule: same entry, exit and costs |
 | Results outside market hours | Identical to the main rule, apart from the variant's own "strong" bar |
 
+## Checking the day's minutes
+
+A feed that stops early looks like a calm market. In the reviewer's example, losing the last 90 minutes turned -2% into +5%. So the whole session is checked first:
+
+| Check | Share | Nifty 500 |
+|---|---|---|
+| Right day, full minutes, in order, no repeats | Yes | Yes |
+| Reaches the end of trading (15:30) | Last trade at most 5 minutes earlier | Last minute present |
+| Gaps | At most 15 minutes | At most 5 minutes missing all day |
+| Old prices repeated | Minutes without trades are ignored | Unchanged for more than 5 minutes is stale |
+| Matches the official closing price | Within 1% | Not checked |
+
+If either one fails, both variants are unknown and the reason is saved.
+
+Since 7 December 2026, shares with futures and options reportedly end the day with an auction from 15:30 ([summary of the change](https://www.tick2trade.com/blogs/sebi-revises-nse-closing-auction-session-rules)). Auction prices are not used here, and results published from 15:30 to 15:50 are unknown.
+
 ## When data is missing
 
 If the time is unreliable, minutes are missing, or there was no trade close enough, the event is **unknown** for that variant. It is left out and counted in the report, never guessed. The main rule is unaffected.
@@ -51,6 +67,7 @@ The same calculation as the main result, shown only at the same decision points,
 
 ## Limits
 
+- A share's last minute can differ from its auction price by up to 1%. That difference is lost between the two parts of the reaction.
 - The exchange's time is when the notice appeared there. News may reach some traders earlier, and neither starting point can detect that.
 - The market comparison joins two measures: Nifty 500 for the same-day minutes, and the average of the 500 companies for the full session.
 - The one-minute price reader follows Upstox's documentation but hasn't run on a real account.

@@ -55,14 +55,14 @@ class FakeSource:
 
 
 def minute_bars(day: str, changes: dict[str, float], start: float = 100.0) -> pd.DataFrame:
-    """One-minute bars that stay flat except at the given bar starts."""
+    """One-minute bars that stay flat, apart from a hundred-millionth of movement, except at the given bar starts."""
     times = pd.date_range(f"{day} 09:15", f"{day} 15:29", freq="1min", tz=IST)
     close = pd.Series(np.nan, index=times)
     close.iloc[0] = start
     for clock, price in changes.items():
         close[pd.Timestamp(f"{day} {clock}", tz=IST)] = price
-    close = close.ffill()
-    return pd.DataFrame({"open": close.shift(1).fillna(start), "close": close})
+    close = close.ffill() * (1 + 1e-8 * (np.arange(len(times)) % 2))
+    return pd.DataFrame({"open": close.shift(1).fillna(start), "close": close, "volume": 100.0})
 
 
 class TempCase(unittest.TestCase):
@@ -530,11 +530,66 @@ class SameDayTests(unittest.TestCase):
     sessions = pd.bdate_range("2027-01-04", periods=20)
     universe = {"companies": {"A": {"key": "K1", "covered": True}}}
 
-    def decide(self, published: str, own=None, index=None, source: str = "exchange") -> dict:
-        event = {"symbol": "A", "period": SEASON, "published_at": ist(published).isoformat(), "time_source": source}
+    def decide(self, published: str, own=None, index=None, source: str = "exchange", close: float | None = None) -> dict:
+        event = {"symbol": "A", "period": SEASON, "published_at": ist(published).isoformat(), "time_source": source,
+                 "time_precision": drift.time_precision(published)}
         prices = flat_prices(self.sessions)
-        prices.close.loc["2027-01-13", "K1"] = 102.0
+        last = close or (float(own["close"].iloc[-1]) if own is not None else 100.0)  # the official close of that day
+        prices.close.loc[:"2027-01-12", "K1"], prices.close.loc["2027-01-13":, "K1"] = last, 1.02 * last
         return drift.decide(event, self.universe, prices, BARS, ist("2027-01-13T19:00"), [], own, index)
+
+    def test_shortened_feed_is_unknown_not_a_different_answer(self) -> None:
+        """The reviewer's case: -2% for the full day looked like +5% without its last 90 minutes."""
+        full, flat = minute_bars("2027-01-12", {"13:30": 105.0, "14:30": 98.0}), minute_bars("2027-01-12", {})
+        good = self.decide("2027-01-12T13:00:20", full, flat)
+        self.assertAlmostEqual(good["reaction_same_day"], 0.98 * 1.02 - 1.005)
+        for cut in (6, 90, 200):
+            for own, index, status in ((full[:-cut], flat, "incomplete"), (full, flat[:-cut], "index_incomplete")):
+                out = self.decide("2027-01-12T13:00:20", own, index, close=98.0)
+                self.assertEqual((out["same_day_status"], out["after_minute_status"]), (status, status))
+                self.assertEqual((out["reaction_same_day"], out["strong_same_day"], out["strong_after_minute"]), (None, None, None))
+                self.assertEqual(out["reaction"], good["reaction"])  # the main rule doesn't use minutes
+
+    def test_untrustworthy_sessions(self) -> None:
+        good = minute_bars("2027-01-12", {"13:30": 105.0})
+        silent = good.assign(volume=good["volume"].where(good.index < ist("2027-01-12T14:00"), 0.0))  # old price repeated to the close
+        hole = good[(good.index < ist("2027-01-12T10:00")) | (good.index >= ist("2027-01-12T10:16"))]
+        shifted = good.set_axis(good.index + pd.Timedelta(days=1))
+        broken = good.copy()
+        broken.iloc[100, 1] = np.nan
+        cases = {
+            "incomplete": [silent, hole, good[16:]], "stale": [good.assign(volume=0.0)], "close_differs": [good.assign(close=good["close"] * 1.02)],
+            "bad_times": [shifted, good.tz_localize(None), good[::-1], pd.concat([good, good[-1:]]), good.set_axis(good.index + pd.Timedelta(seconds=30))],
+            "bad_prices": [broken, good.assign(open=0.0)], "no_minutes": [None, good[:0]],
+        }
+        self.assertEqual(drift.session_minutes(good, date(2027, 1, 12), 105.0)[0], "ok")
+        for status, examples in cases.items():
+            for number, bars in enumerate(examples):
+                self.assertEqual(drift.session_minutes(bars, date(2027, 1, 12), 105.0)[0], status, f"{status} {number}")
+        self.assertEqual(drift.session_minutes(good, date(2027, 1, 12), np.nan)[0], "close_differs")
+
+    def test_untrustworthy_index(self) -> None:
+        day, good = date(2027, 1, 12), minute_bars("2027-01-12", {"13:30": 101.0}).assign(volume=0.0)
+        frozen = good.copy()
+        frozen.loc[ist("2027-01-12T14:00"):, "close"] = 101.0
+        brief = good.copy()
+        brief.loc[ist("2027-01-12T14:00"):ist("2027-01-12T14:05"), "close"] = 101.5
+        for bars, status in ((good, "ok"), (brief, "ok"), (good.drop(good.index[50:55]), "ok"), (good.drop(good.index[50:56]), "incomplete"),
+                             (good[:-1], "incomplete"), (frozen, "stale")):
+            self.assertEqual(drift.session_minutes(bars, day)[0], status)
+
+    def test_quiet_but_trading_share_is_accepted_and_auction_bars_are_ignored(self) -> None:
+        good = minute_bars("2027-01-12", {"13:30": 105.0})
+        self.assertEqual(drift.session_minutes(good[::10], date(2027, 1, 12), 105.0)[0], "ok")
+        late = pd.date_range("2027-01-12 15:30", periods=11, freq="1min", tz=IST)
+        auction = pd.DataFrame({"open": 90.0, "close": 90.0, "volume": 5.0}, index=late)
+        status, bars = drift.session_minutes(pd.concat([good, auction]), date(2027, 1, 12), 105.0)
+        self.assertEqual((status, len(bars)), ("ok", 375))
+
+    def test_results_during_the_closing_auction_are_unknown(self) -> None:
+        bars = minute_bars("2027-01-12", {})
+        for clock, status in (("15:29:59", "ok"), ("15:30:00", "closing_auction"), ("15:49:59", "closing_auction"), ("15:50:00", "outside_hours")):
+            self.assertEqual(self.decide(f"2027-01-12T{clock}", bars, bars)["same_day_status"], status)
 
     def test_only_the_move_after_the_announcement_counts(self) -> None:
         # +10% in the bar before the announcement, +5% afterwards.
@@ -557,16 +612,20 @@ class SameDayTests(unittest.TestCase):
         self.assertEqual((out["strong_same_day"], out["strong_after_minute"]), (True, False))
         timing = out["same_day_timing"]
         self.assertEqual((timing["gap_seconds"], timing["base_age_seconds"], timing["missed_seconds"]), (50, [50, 110], 10))
-        self.assertEqual((timing["base_price"], timing["after_price"], timing["time_uncertainty_seconds"]), (100, 110, 0))
+        self.assertAlmostEqual(timing["base_price"], 100, places=5)
+        self.assertAlmostEqual(timing["after_price"], 110, places=5)
+        self.assertEqual(timing["time_uncertainty_seconds"], 0)
 
     def test_time_without_seconds_allows_for_the_whole_minute(self) -> None:
         own, flat = minute_bars("2027-01-12", {"13:00": 110.0}), minute_bars("2027-01-12", {})
-        out = self.decide("2027-01-12T13:00:00", own, flat)
+        out = self.decide("2027-01-12T13:00", own, flat)
         timing = out["same_day_timing"]
         self.assertEqual((timing["time_uncertainty_seconds"], timing["missed_seconds"], timing["base_age_seconds"]), (59, 60, [0, 119]))
         self.assertAlmostEqual(out["reaction_after_minute"], 1.02 - 1.005)
-        exact = self.decide("2027-01-12T13:01:00.5", own, flat)["same_day_timing"]
-        self.assertEqual((exact["time_uncertainty_seconds"], exact["missed_seconds"]), (0, 59.5))
+        exact = self.decide("2027-01-12T13:00:00", own, flat)
+        timing = exact["same_day_timing"]
+        self.assertEqual((timing["time_uncertainty_seconds"], timing["missed_seconds"], timing["base_age_seconds"]), (0, 0, [0, 60]))
+        self.assertAlmostEqual(exact["reaction_after_minute"], 1.10 * 1.02 - 1.005)  # the 13:00 bar began after it
 
     def test_late_start_uses_the_market_from_the_same_minute(self) -> None:
         own = minute_bars("2027-01-12", {"13:08": 105.0})
@@ -579,15 +638,13 @@ class SameDayTests(unittest.TestCase):
     def test_later_start_keeps_the_whole_first_minute(self) -> None:
         own, flat = minute_bars("2027-01-12", {"13:01": 110.0}), minute_bars("2027-01-12", {})
         out = self.decide("2027-01-12T13:00:20", own, flat)
-        self.assertEqual(out["same_day_timing"]["after_price"], 100)  # where that minute opened, not where it closed
+        self.assertAlmostEqual(out["same_day_timing"]["after_price"], 100, places=5)  # where that minute opened, not where it closed
         self.assertAlmostEqual(out["reaction_after_minute"], 1.10 * 1.02 - 1.005)
 
     def test_no_trade_after_the_announcement_is_unknown(self) -> None:
         bars = minute_bars("2027-01-12", {})
         out = self.decide("2027-01-12T15:29:30", bars, bars)
         self.assertEqual((out["same_day_status"], out["after_minute_status"], out["strong_after_minute"]), ("ok", "no_clean_start", None))
-        quiet = bars[bars.index < ist("2027-01-12T13:00")]
-        self.assertEqual(self.decide("2027-01-12T13:00:20", quiet, bars)["after_minute_status"], "no_clean_start")
 
     def test_after_hours_equals_the_primary(self) -> None:
         for source in ("exchange", "news"):
@@ -599,8 +656,8 @@ class SameDayTests(unittest.TestCase):
     def test_doubtful_data_is_left_out_not_guessed(self) -> None:
         bars = minute_bars("2027-01-12", {})
         quiet = bars[(bars.index.hour < 11) | (bars.index.hour > 13)]
-        for args, status in (((bars, bars, "news"), "unreliable_time"), ((None, bars), "no_minutes"), ((bars, None), "no_index_minutes"),
-                             ((quiet, bars), "no_clean_base")):
+        for args, status in (((bars, bars, "news"), "unreliable_time"), ((None, bars), "no_minutes"), ((bars, None), "index_no_minutes"),
+                             ((quiet, bars), "incomplete")):
             out = self.decide("2027-01-12T13:00:00", *args)
             self.assertEqual((out["same_day_status"], out["strong_same_day"], out["status"]), (status, None, "ok"))
         self.assertEqual(self.decide("2027-01-12T09:15:30", bars, bars)["same_day_status"], "no_clean_base")
@@ -709,11 +766,28 @@ class InputTests(TempCase):
         self.assertEqual(self.journal.read("decision"), {})
         self.assertEqual(app.daily(self.journal, source, lambda: late)["late"], 1)
 
+    def test_time_is_kept_as_written(self) -> None:
+        for symbol, text, precision in (("A", "2027-01-12T13:00+05:30", "minute"), ("B", "2027-01-12T13:00:00+05:30", "second"),
+                                        ("C", "2027-01-12 13:00:00.250+05:30", "second"), ("D", "2027-01-12T07:30Z", "minute")):
+            if symbol in self.journal.read("universe")[SEASON]["companies"]:
+                self.assertEqual(app.add_events(self.journal, [{**self.row, "symbol": symbol, "published_at": text}], self.now), {})
+                event = self.journal.read("event")[f"{SEASON}|{symbol}"]
+                self.assertEqual((event["published_text"], event["time_precision"]), (text, precision))
+            self.assertEqual(drift.time_precision(text), precision)
+        for text in ("2027-01-12T13+05:30", "2027-01-12"):
+            self.assertIn(drift.time_precision(text), ("hour", "day"))
+        refused = app.add_events(self.journal, [{**self.row, "published_at": "2027-01-12T13+05:30"}], self.now)
+        self.assertIn("only a date or an hour", list(refused.values())[0])
+        self.assertEqual(drift.same_day_moves({"published_at": "2027-01-12T13:00:00+05:30", "time_source": "exchange"}, None, None)["before"],
+                         "unreliable_time")  # a record without its precision is never assumed exact
+
     def test_same_day_minutes_reach_the_decision(self) -> None:
         row = {**self.row, "published_at": "2027-01-12T13:00:00+05:30", "time_source": "Exchange"}
         app.add_events(self.journal, [row], self.now)
         day = date(2027, 1, 12)
-        source = FakeSource(flat_prices(pd.bdate_range("2027-01-04", "2027-01-13")), minutes={
+        prices = flat_prices(pd.bdate_range("2027-01-04", "2027-01-13"))
+        prices.close.loc["2027-01-12":, "K1"] = 106.0
+        source = FakeSource(prices, minutes={
             ("K1", day): minute_bars("2027-01-12", {"13:05": 106.0}), (app.MARKET_INDEX, day): minute_bars("2027-01-12", {})})
         app.daily(self.journal, source, lambda: ist("2027-01-14T08:00"))
         decision = self.journal.read("decision")[f"{SEASON}|A"]

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import random
+import re
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
@@ -23,7 +24,7 @@ from src.experiment.nse_calendar import CALENDAR, CalendarError
 from src.risk.india_charges import IST, delivery_charges, rates_on
 
 DESIGN = {
-    "version": 3,
+    "version": 4,
     "universe_size": 500,
     "turnover_sessions": 126,
     "covered_companies": 30,
@@ -59,9 +60,15 @@ DESIGN = {
     "maximum_missing_share": 0.1,         # of recorded events without a usable decision and outcome
     "maximum_seasons": 10,                # calendar seasons, including those with too little evidence
     # Secondary variant S: also counts the move after a market-hours announcement on the same day.
-    "close_time": "15:30",
+    "close_time": "15:30",                # end of continuous trading
+    "auction_end": "15:50",               # closing auction, matching included, since 7 December 2026
     "same_day_base_minutes": 15,          # oldest acceptable last trade before the announcement
     "same_day_start_minutes": 15,         # S_after: longest acceptable wait for the first trade after it
+    "minute_gap": 15,                     # longest gap between two trades of a share that day
+    "minute_close_gap": 5,                # its last trade must be this close to the end of trading
+    "minute_close_tolerance": 0.01,       # and within this of the official closing price
+    "index_missing_minutes": 5,           # the market index is published every minute
+    "index_frozen_minutes": 5,            # an index that stops moving for longer is stale
     "resamples": 5000,
 }
 
@@ -105,28 +112,83 @@ def reaction_day(published: datetime) -> date:
     return CALENDAR.session_on_or_after(day)
 
 
-def same_day_moves(event: dict, minutes: pd.DataFrame | None, index_minutes: pd.DataFrame | None) -> dict:
+def time_precision(text: str) -> str:
+    """How exactly a publication time was written: 13:00 is a `minute`, 13:00:00 a `second`, 13 only an `hour`."""
+    found = re.search(r"[T ](\d{2})(?::?(\d{2}))?(?::?(\d{2}))?", text.strip())
+    if not found:
+        return "day"
+    return "second" if found[3] else "minute" if found[2] else "hour"
+
+
+def session_minutes(bars: pd.DataFrame | None, day: date, close: float | None = None) -> tuple[str, pd.DataFrame | None]:
+    """
+    One day's usable one-minute bars of continuous trading, or why they can't be trusted.
+
+    A feed that stops early, or repeats an old price, looks like a calm market. So the whole session is
+    checked, not just the bars that are used. close: a share's official closing price that day. Without
+    it the bars are the market index, which has no volume but must have a value for every minute.
+    """
+    if bars is None or bars.empty:
+        return "no_minutes", None
+    if bars.index.tz is None or not bars.index.is_monotonic_increasing or bars.index.has_duplicates:
+        return "bad_times", None
+    local = bars.index.tz_convert(IST)
+    if any(t.date() != day or t.second or t.microsecond for t in local):
+        return "bad_times", None
+    opening, closing = at_ist(day, DESIGN["entry_time"]), at_ist(day, DESIGN["close_time"])
+    bars = bars[(bars.index >= opening) & (bars.index < closing)]
+    values = bars[["open", "close"]].to_numpy()
+    if not (np.isfinite(values).all() and (values > 0).all()):
+        return "bad_prices", None
+    minute = pd.Timedelta(minutes=1)
+    if close is None:
+        expected = int((closing - opening) / minute)
+        if expected - len(bars) > DESIGN["index_missing_minutes"] or closing - bars.index[-1] > minute:
+            return "incomplete", None
+        unchanged = bars["close"].diff().eq(0)
+        if unchanged.groupby((~unchanged).cumsum()).sum().max() > DESIGN["index_frozen_minutes"]:
+            return "stale", None
+        return "ok", bars
+    bars = bars[bars["volume"] > 0]  # a minute without trades repeats an old price
+    if bars.empty:
+        return "stale", None
+    if closing - (bars.index[-1] + minute) > timedelta(minutes=DESIGN["minute_close_gap"]):
+        return "incomplete", None
+    edges = pd.DatetimeIndex([pd.Timestamp(opening) - minute]).append(bars.index.tz_convert(IST))
+    if (edges[1:] - edges[:-1]).max() - minute > timedelta(minutes=DESIGN["minute_gap"]):
+        return "incomplete", None
+    if not abs(bars["close"].iloc[-1] / close - 1) <= DESIGN["minute_close_tolerance"]:
+        return "close_differs", None
+    return "ok", bars
+
+
+def same_day_moves(event: dict, minutes: pd.DataFrame | None, index_minutes: pd.DataFrame | None, close: float = np.nan) -> dict:
     """
     The company's and the market's move on the day of a market-hours announcement, from two starting points.
 
-    minutes: one-minute bars indexed by start time.
+    minutes: one-minute bars indexed by start time. close: the share's official closing price that day.
     before: the last bar that had ended at publication. It can include up to `gap_seconds` of trading from
         before the announcement, so an early leak in that gap is counted.
     after: the open of the first bar that began after publication. It contains nothing from before the
         announcement, but misses the reaction during the first `missed_seconds`.
-    A time without seconds may be up to 59 seconds later than it says; both starting points allow for that.
+    A time written without seconds may be up to 59 seconds later than it says; both starting points allow for that.
+    Any doubt about either set of bars makes the whole observation unknown.
     """
     published = datetime.fromisoformat(event["published_at"]).astimezone(IST)
     day = published.date()
-    if not CALENDAR.is_session(day) or not at_ist(day, DESIGN["entry_time"]) <= published < at_ist(day, DESIGN["close_time"]):
+    if not CALENDAR.is_session(day) or not at_ist(day, DESIGN["entry_time"]) <= published < at_ist(day, DESIGN["auction_end"]):
         return {"before": "outside_hours", "after": "outside_hours"}
-    if event.get("time_source") != "exchange":
+    if published >= at_ist(day, DESIGN["close_time"]):  # the auction price may hold part of the reaction
+        return {"before": "closing_auction", "after": "closing_auction"}
+    if event.get("time_source") != "exchange" or event.get("time_precision") not in ("minute", "second"):
         return {"before": "unreliable_time", "after": "unreliable_time"}
-    if minutes is None or minutes.empty:
-        return {"before": "no_minutes", "after": "no_minutes"}
-    if index_minutes is None or index_minutes.empty:
-        return {"before": "no_index_minutes", "after": "no_index_minutes"}
-    unsure = 59 if published.second == 0 and published.microsecond == 0 else 0
+    status, minutes = session_minutes(minutes, day, close)
+    if status != "ok":
+        return {"before": status, "after": status}
+    status, index_minutes = session_minutes(index_minutes, day)
+    if status != "ok":
+        return {"before": f"index_{status}", "after": f"index_{status}"}
+    unsure = 0 if event["time_precision"] == "second" else 59
     latest = published + timedelta(seconds=unsure)
     out = {"timing": {"time_uncertainty_seconds": unsure}}
 
@@ -237,7 +299,7 @@ def decide(event: dict, universe: dict, prices: Prices, bars: dict[str, float], 
     out |= {"reaction": reaction, "strong": reaction >= bars["reaction"], "covered": member["covered"],
             "momentum_ok": bool(mine > past.median())}
 
-    sameday = same_day_moves(event, minutes, index_minutes)
+    sameday = same_day_moves(event, minutes, index_minutes, float(previous))  # results came out on the previous session
     if "timing" in sameday:
         out["same_day_timing"] = sameday["timing"]
     for name, suffix in (("before", "same_day"), ("after", "after_minute")):

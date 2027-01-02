@@ -23,7 +23,7 @@ import requests
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from src.experiment import corporate_actions
+from src.experiment import corporate_actions, results_drift as drift
 from src.experiment.nse_calendar import CALENDAR
 from src.experiment.results_drift import DESIGN
 from src.experiment.upstox_prices import INSTRUMENTS, MARKET_INDEX, PriceError, Upstox, to_prices
@@ -105,22 +105,17 @@ def check_splits(api, keys: dict[str, str], actions: dict[str, list], today: dat
 
 
 def check_minutes(api, keys: dict[str, str], today: date) -> tuple[str, str]:
-    latest, notes, problems = last_session(today - timedelta(days=1)), [], []
-    opening, closing = DESIGN["entry_time"], DESIGN["close_time"]
+    """Judged by the same rules the experiment uses, so a pass here means the same-day variants can work."""
+    day, notes, problems = last_session(today - timedelta(days=1)), [], []
     for name, key in keys.items():
-        bars = api.minutes(key, latest)
-        if bars.empty:
-            problems.append(f"{name}: no minutes on {latest}")
+        bars, daily = api.minutes(key, day), api.candles(key, day, day)["close"]
+        status, usable = drift.session_minutes(bars, day, float(daily.iloc[-1]) if len(daily) else float("nan"))
+        if status != "ok":
+            problems.append(f"{name}: {status}, {len(bars)} bars" + (f" ending {bars.index[-1]:%H:%M}" if len(bars) else ""))
             continue
-        clock = bars.index.tz_convert(IST).strftime("%H:%M")
-        if bars.index.has_duplicates or clock.min() < opening or clock.max() >= closing or set(bars.index.second) != {0}:
-            problems.append(f"{name}: unexpected times {clock.min()} to {clock.max()}")
-        gap = bars.index.to_series().diff().max()
-        daily = api.candles(key, latest, latest)["close"]
-        apart = abs(bars["close"].iloc[-1] / daily.iloc[-1] - 1) if len(daily) else float("nan")
-        if not apart <= 0.01:
-            problems.append(f"{name}: last minute and daily close are more than 1% apart, or the day is missing")
-        notes.append(f"{name} {len(bars)} bars, longest gap {int(gap.total_seconds() // 60) if len(bars) > 1 else '-'} min, {apart:.2%} from daily close")
+        apart = abs(usable["close"].iloc[-1] / daily.iloc[-1] - 1)
+        extra = len(bars) - len(usable)
+        notes.append(f"{name} {len(usable)} bars, {extra} outside 09:15-15:30 or without trades, {apart:.2%} from daily close")
     name, key = next(iter(keys.items()))
     for day in (today - timedelta(days=365), OLD_MINUTES):
         tried = [day - timedelta(days=back) for back in range(5)]
@@ -132,7 +127,8 @@ def check_minutes(api, keys: dict[str, str], today: date) -> tuple[str, str]:
 def check_index(api, today: date) -> tuple[str, str]:
     day = last_session(today - timedelta(days=1))
     bars = api.minutes(MARKET_INDEX, day)
-    return ("pass" if len(bars) >= 370 else "fail"), f"{len(bars)} of 375 minutes on {day}"
+    status, _ = drift.session_minutes(bars, day)
+    return ("pass" if status == "ok" else "fail"), f"{status}: {len(bars)} minutes on {day}"
 
 
 def check_holidays(body: dict, year: int) -> tuple[str, str]:

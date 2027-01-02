@@ -27,8 +27,8 @@ The data readers were written from Upstox's documentation. This check finds out 
 | Daily candles | 253 or more sessions, none missing, yesterday included |
 | Corporate actions | Dividends, bonuses and splits are readable; compare two with the company's notices |
 | Split handling | Prices are always adjusted or always raw, not a mixture |
-| Minute candles | Correct times, back to January 2022, last minute within 1% of the daily close |
-| Index minutes | Nifty 500 minutes for a full session |
+| Minute candles | Passes the same completeness rules as the same-day test, and goes back to January 2022 |
+| Index minutes | Nifty 500 complete for a full session and not frozen |
 | Holidays | Same dates as our calendar. 29 October 2027 may show as special hours, which is expected |
 | Publication times | By hand, see below |
 

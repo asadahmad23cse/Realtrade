@@ -2,7 +2,7 @@
 
 **Status: built, not yet registered.** It becomes fixed when `python research/results_drift.py register` writes these rules to the journal, before the first event. The exact values are in `DESIGN` in `src/experiment/results_drift.py`. If the rules, the calculation code or a registered tax rate change afterwards, every command refuses to run. A code correction needs `amend` with a reason, which every report then shows. A rule can't be amended.
 
-Version 3 (January 2027) corrects earlier versions after two independent reviews. Nothing had been registered under them.
+Version 4 (January 2027) corrects earlier versions after three independent reviews. Nothing had been registered under them.
 
 This is a paper experiment. It cannot place orders.
 
@@ -107,6 +107,7 @@ Unless stated, strong stocks partly move together (1.2% monthly). Assumptions, s
 ## Known limits
 
 - **No real data yet.** The readers for prices, minutes and corporate actions follow Upstox's documentation but have not run on a real account.
+- Results published during the closing auction (about 15:30 to 15:50) may already move that day's closing price. The main rule starts from that price, so it can miss part of the reaction.
 - Dividends recorded with a wrong amount or ex-date would pass unnoticed. The report shows the result without dividends, so a large effect is visible.
 - A bonus or split that Upstox doesn't list and that moves the price by less than 15% is not caught.
 - A dividend and a share change during the same trade always wait for a person, because it is unclear which shares the dividend was paid on.

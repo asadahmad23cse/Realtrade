@@ -35,7 +35,8 @@ class FakeApi:
 
     def minutes(self, key, day):
         times = pd.date_range(f"{day} 09:15", periods=self.count, freq="1min", tz=IST)
-        return pd.DataFrame({"open": 50.0 if self.raw else 100.0, "close": 50.0 if self.raw else 100.0, "volume": 1.0}, index=times)
+        wobble = (50.0 if self.raw else 100.0) * (1 + 1e-6 * (pd.Series(range(self.count), index=times) % 2))
+        return pd.DataFrame({"open": wobble, "close": wobble, "volume": 1.0})
 
     def actions(self, key):
         return [Action(SPLIT, "shares", 2.0, "Bonus 1:1"), Action(date(2025, 8, 14), "dividend", 5.0)]
@@ -63,7 +64,7 @@ class CheckTests(unittest.TestCase):
     def test_bad_answers_are_reported_and_the_rest_still_run(self) -> None:
         self.assertEqual(self.statuses(FakeApi(lose_day="2027-02-09"))["daily candles"], "fail")
         self.assertEqual(self.statuses(FakeApi(lose_day="2027-01-20"))["daily candles"], "fail")
-        found = self.statuses(FakeApi(minutes=400))
+        found = self.statuses(FakeApi(minutes=285))
         self.assertEqual((found["minute candles"], found["holidays"]), ("fail", "pass"))
         self.assertEqual(self.statuses(FakeApi(minutes=200))["index minutes"], "fail")
         self.assertEqual(self.statuses(FakeApi(), lambda url: {"data": []})["holidays"], "review")

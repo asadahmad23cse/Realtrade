@@ -143,7 +143,8 @@ def add_events(journal: Journal, rows: list[dict], now: datetime) -> dict[str, s
         name = f"line {number} ({row.get('symbol', '?')})"
         try:
             symbol, period = row["symbol"].strip().upper(), quarter_end(row["period"].strip())
-            published = datetime.fromisoformat(row["published_at"].strip())
+            written = row["published_at"].strip()
+            published, precision = datetime.fromisoformat(written), drift.time_precision(written)
             source, link = row["source"].strip(), (row.get("link") or "").strip()
             time_source = (row.get("time_source") or "").strip().lower()
         except (KeyError, ValueError, AttributeError, TypeError) as exc:
@@ -152,8 +153,8 @@ def add_events(journal: Journal, rows: list[dict], now: datetime) -> dict[str, s
         key = drift.event_id(period, symbol)
         if published.tzinfo is None:
             refused[name] = "publication time has no time zone (use +05:30)"
-        elif published.astimezone(IST).strftime("%H:%M:%S") == "00:00:00":
-            refused[name] = "only a date was given; the exact publication time is needed"
+        elif precision in ("day", "hour") or published.astimezone(IST).strftime("%H:%M:%S") == "00:00:00":
+            refused[name] = "only a date or an hour was given; the exact publication time is needed"
         elif published > now:
             refused[name] = "publication time is in the future"
         elif not source:
@@ -171,7 +172,7 @@ def add_events(journal: Journal, rows: list[dict], now: datetime) -> dict[str, s
                 refused[name] = "already recorded with another time; the first record stands"
         else:
             payload = {"symbol": symbol, "period": period, "published_at": published.isoformat(), "source": source, "link": link,
-                       "time_source": time_source}
+                       "time_source": time_source, "published_text": written, "time_precision": precision}
             journal.add("event", key, payload, now)
             known[key] = payload
     return refused

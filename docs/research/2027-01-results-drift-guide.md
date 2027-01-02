@@ -8,6 +8,10 @@ Everything is on paper. Use PowerShell in the project folder.
 2. Add it to `.env` yourself and never share it: `UPSTOX_ANALYTICS_TOKEN=...`
 3. Register the rules: `python research/results_drift.py register`
 
+To practise every step on invented data, run `python research/rehearsal.py`. It takes two to three minutes and never touches the real journal.
+
+You can follow progress on the portal under **Results Experiment**. It is view-only.
+
 Before registering, run the [Upstox check](2027-01-upstox-check.md). Its answers may still change the rules, which is impossible afterwards.
 
 ## Before each season
@@ -29,6 +33,7 @@ EXAMPLE,2026-12-31,2027-01-14T18:05:00+05:30,exchange filing,https://...,exchang
 
 - Use the time the exchange published the results, not a news article's time.
 - Include **every** company that reported, good or bad. Adding only interesting ones ruins the test.
+- Copy the time exactly as the exchange shows it. Write `13:00` if it has no seconds; never add `:00`.
 - Write `exchange` under `time_source` only when the time comes from the exchange's own notice. Otherwise leave it empty: the event still counts for the main test.
 - Rows with only a date are refused.
 - At least 400 of the 500 companies must be recorded, or the season doesn't count.
