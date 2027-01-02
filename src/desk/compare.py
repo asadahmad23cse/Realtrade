@@ -4,8 +4,9 @@ Collects Upstox's daily prices beside the present ones and compares them. Paper 
     python -m src.desk.compare           what was found so far; connects to nothing
     python -m src.desk.compare --fees    what the recorded paper trades would have cost at each broker
 
-Upstox may replace Yahoo only after DAYS sessions in which at least SHARE of its evening closes lie within CLOSE_ENOUGH
-of NSE's official ones. A share without an Upstox price counts against it. A person must still look at each difference.
+Upstox may replace Yahoo only after DAYS sessions in which at least SHARE of its evening opens, highs, lows and closes
+each lie within CLOSE_ENOUGH of NSE's official ones. Paper trading uses all four. A price that only one of them has counts
+as wrong. A session counts only if nearly all shares could be compared. A person must still look at each difference.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import math
 import sqlite3
 import sys
 import threading
+from collections import Counter
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -32,6 +34,9 @@ from src.risk.india_charges import IST
 logger = logging.getLogger(__name__)
 DAYS, SHARE, CLOSE_ENOUGH = 10, 0.99, 0.001
 WHOLE = 0.95     # an evening reading with fewer prices is tried again, because the service may not be ready
+FEWEST = 400     # shares in a session that counts. About 500 are asked for
+COVERED = 0.95   # part of them that NSE's file must have. Without it, a few matching prices would look like full agreement
+MOST_MISSED = 2  # sessions that may be missing among the newest DAYS that count
 TRIES = 8        # failed or thin readings a day, a quarter of an hour apart
 LOOK_BACK = 20   # sessions read again at most after a long break
 PRICES = ("open", "high", "low", "close")
@@ -49,11 +54,13 @@ class Comparison:
     def wanted(self) -> bool:
         return (self.desk.config.get("prices") or {}).get("upstox") is True  # only an exact `true` connects
 
-    def shares(self) -> list[str]:
-        """The shares the scan studies, and those held on paper."""
+    def shares(self) -> dict[str, str | None]:
+        """The shares the scan studies, and those held on paper, with NSE's ISIN."""
         table, book = self.desk.feed.table(), self.desk.ledger.read()
         studied = table[(table["turnover_rank"] <= DESIGN["universe_size"]) & ~table["series"].isin(RESTRICTED)]["symbol"]
-        return sorted(set(studied) | {s["symbol"] for s in book["signal"].values() if s["decision"] == "accepted" and self.desk._alive(s, book)})
+        wanted = set(studied) | {s["symbol"] for s in book["signal"].values() if s["decision"] == "accepted" and self.desk._alive(s, book)}
+        known = dict(zip(table["symbol"], table["isin"]))
+        return {symbol: known.get(symbol) for symbol in sorted(wanted)}
 
     def look(self) -> str:
         """Read what is due. Never raises: a failure is kept in `state` and told once a day."""
@@ -104,15 +111,16 @@ class Comparison:
             return "given up for today"
         self._tried[due] = self._tried.get(due, 0) + 1
         self._reader = self._reader or self._make()
-        shares = self.shares()
-        keys = self._reader.keys(shares)
+        isins = self.shares()
+        shares = list(isins)
+        keys, unmapped = self._reader.keys(isins)
         if not keys:
             raise PriceError("Upstox lists none of the studied shares")
         if new:
-            bars = self._reader.evening(keys, due)
+            bars, refused = self._reader.evening(keys, due)
             if not bars or (len(bars) < WHOLE * len(keys) and self._tried[due] < TRIES):  # nothing at all is a missed evening, not a measurement
-                raise PriceError(f"Only {len(bars)} of {len(keys)} shares have a price for {due}")
-            self.store.save(due, EVENING, shares, bars, now)
+                raise PriceError(f"Only {len(bars)} of {len(keys)} shares have a price for {due}. Most often: {Counter(refused.values()).most_common(1)[0][0]}")
+            self.store.save(due, EVENING, shares, bars, now, unmapped | refused)
             self._keep_yahoo(now, {due: shares})
         if old:
             found = self._reader.later(keys, old[0], old[-1])
@@ -120,7 +128,7 @@ class Comparison:
                 bars = {s: days[day] for s, days in found.items() if day in days}
                 if not bars or (len(bars) < WHOLE * len(keys) and self._tried[due] < TRIES):
                     raise PriceError(f"Only {len(bars)} of {len(keys)} shares have a candle for {day}")
-                self.store.save(day, LATER, shares, bars, now)
+                self.store.save(day, LATER, shares, bars, now, unmapped)
         self._tried.pop(due, None)
         return "read"
 
@@ -162,24 +170,27 @@ def near(one: float, other: float) -> bool:
     return abs(one / other - 1) <= CLOSE_ENOUGH + 1e-9 or abs(one - other) <= 0.011
 
 
+def gaps(mine: Bar, other: Bar) -> dict[str, float]:
+    """The prices that differ too much, and by how much."""
+    return {n: getattr(mine, n) / getattr(other, n) - 1 for n in PRICES if not near(getattr(mine, n), getattr(other, n))}
+
+
 def reason(mine: Bar, other: Bar) -> str:
     """What a difference looks like. It is a hint for a person, not proof."""
-    ratio = [getattr(mine, n) / getattr(other, n) for n in PRICES]
+    ratio, wrong = [getattr(mine, n) / getattr(other, n) for n in PRICES], gaps(mine, other)
     if abs(ratio[3] - 1) > 0.01 and max(ratio) / min(ratio) - 1 <= 2 * CLOSE_ENOUGH:
         return "all prices differ by one ratio, as after a split"
-    if all(near(getattr(mine, n), getattr(other, n)) for n in PRICES[:3]):
+    if list(wrong) == ["close"]:
         return "only the close differs" + (", and the other one is an estimate" if other.estimated or mine.estimated else "")
-    return "unexplained"
+    return "the close agrees" if "close" not in wrong else "unexplained"
 
 
 def against(asked: list[str], mine: dict[str, Bar], other: dict[str, Bar]) -> dict:
-    """Counts only shares that the other source has. One missing at Upstox counts as wrong."""
-    judged = [s for s in asked if s in other]
-    missing = [s for s in judged if s not in mine]
-    both = [s for s in judged if s in mine]
-    right = {name: sum(near(getattr(mine[s], name), getattr(other[s], name)) for s in both) for name in PRICES}
-    differ = {s: (mine[s].close / other[s].close - 1, reason(mine[s], other[s])) for s in both if not near(mine[s].close, other[s].close)}
-    return {"judged": len(judged), "right": right, "missing": missing, "differ": differ, "only_here": [s for s in asked if s in mine and s not in other]}
+    """Every share that was asked for ends up in exactly one place: compared, missing, only here, or in neither."""
+    both = [s for s in asked if s in mine and s in other]
+    wrong = {s: found for s in both if (found := gaps(mine[s], other[s]))}
+    return {"judged": sum(s in other for s in asked), "right": {n: sum(n not in wrong.get(s, ()) for s in both) for n in PRICES}, "differ": {s: (found, reason(mine[s], other[s])) for s, found in wrong.items()},
+            "missing": [s for s in asked if s in other and s not in mine], "only_here": [s for s in asked if s in mine and s not in other], "neither": [s for s in asked if s not in mine and s not in other]}
 
 
 def compare(store: Store, nse=None) -> list[dict]:
@@ -192,35 +203,56 @@ def compare(store: Store, nse=None) -> list[dict]:
     for day, asked in evening.items():
         mine = store.bars(day, EVENING)
         others = {"NSE": printed.get(day), "Yahoo": store.bars(day, YAHOO), "Upstox later": store.bars(day, LATER)}
-        out.append({"day": day, "asked": len(asked), "got": len(mine), "against": {name: against(asked, mine, bars) for name, bars in others.items() if bars}})
+        out.append({"day": day, "asked": len(asked), "got": len(mine), "refused": store.refused(day, EVENING), "against": {name: against(asked, mine, bars) for name, bars in others.items() if bars}})
     return out
+
+
+def unusable(day: dict) -> str | None:
+    """Why a session can't count towards the mark, or None."""
+    nse = day["against"].get("NSE")
+    if nse is None:
+        return "NSE's file for it isn't there"
+    if day["asked"] < FEWEST:
+        return f"only {day['asked']} shares were asked for, {FEWEST} are needed"
+    if nse["judged"] < COVERED * day["asked"]:
+        return f"NSE's file has only {nse['judged']} of {day['asked']} shares, {COVERED:.0%} are needed"
+    return None
 
 
 def verdict(days: list[dict]) -> tuple[bool, str]:
     """True only when a person may now review the differences. It never switches the source by itself."""
-    judged = [d["against"]["NSE"] for d in days if "NSE" in d["against"]]
-    total, right = sum(j["judged"] for j in judged), sum(j["right"]["close"] for j in judged)
-    if len(judged) < DAYS:
-        return False, f"{len(judged)} of {DAYS} sessions could be compared with NSE's official closes"
-    if right < SHARE * total:
-        return False, f"{right / total:.2%} of the closes agree with NSE, {SHARE:.0%} are needed"
-    open_points = sum(len(j["differ"]) + len(j["missing"]) for j in judged)
-    return True, f"{right / total:.2%} of the closes agree with NSE. A person must now look at {open_points} differences and missing prices"
+    good = [d for d in days if not unusable(d)]
+    if len(good) < DAYS:
+        return False, f"Not ready: {len(good)} of {DAYS} sessions could be fully compared with NSE's official prices"
+    span = clock.sessions_between(good[-DAYS]["day"], good[-1]["day"]) + 1
+    if span > DAYS + MOST_MISSED:
+        return False, f"Not ready: the newest {DAYS} usable sessions are spread over {span}, at most {DAYS + MOST_MISSED} are allowed"
+    found = [d["against"]["NSE"] for d in good]
+    total = sum(f["judged"] + len(f["only_here"]) for f in found)
+    agree = {n: sum(f["right"][n] for f in found) / total for n in PRICES}
+    text = ", ".join(f"{n} {part:.2%}" for n, part in agree.items())
+    if min(agree.values()) < SHARE:
+        return False, f"Not ready: agreement with NSE is {text}. Each must reach {SHARE:.0%}"
+    points = sum(len(f[kind]) for f in found for kind in ("differ", "missing", "only_here", "neither"))
+    return True, f"Ready for your review, not yet approved: agreement with NSE is {text}. Look at all {points} listed points first"
 
 
-def report(days: list[dict], most: int = 15) -> str:
-    lines = []
-    for d in days:
-        lines.append(f"{d['day']}: {d['got']} of {d['asked']} shares read in the evening")
-        for name, a in d["against"].items():
-            lines.append(f"  against {name}: " + ", ".join(f"{n} {a['right'][n]}/{a['judged']}" for n in PRICES) + f", missing {len(a['missing'])}")
-            lines += [f"    {s}: {gap:+.2%}, {why}" for s, (gap, why) in sorted(a["differ"].items(), key=lambda x: -abs(x[1][0]))[:most]]
-            if a["missing"]:
-                lines.append(f"    no Upstox price: {', '.join(a['missing'][:most])}")
+def report(days: list[dict]) -> str:
+    """Every difference, however many, because a person must be able to look at each one."""
     if not days:
         return "No Upstox prices were collected yet"
-    missed = clock.sessions_between(days[0]["day"], days[-1]["day"]) + 1 - len(days)
-    return "\n".join([*lines, *([f"Evenings without a reading: {missed}"] if missed else []), verdict(days)[1]])
+    lines = []
+    for d in days:
+        lines.append(f"{d['day']}: {d['got']} of {d['asked']} shares read in the evening" + (f". Doesn't count: {why}" if (why := unusable(d)) else ""))
+        for name, a in d["against"].items():
+            lines.append(f"  against {name}: " + ", ".join(f"{n} {a['right'][n]}/{a['judged']}" for n in PRICES))
+            lines += [f"    {s}: " + ", ".join(f"{n} {gap:+.2%}" for n, gap in found.items()) + f" ({why})" for s, (found, why) in sorted(a["differ"].items(), key=lambda x: -max(map(abs, x[1][0].values())))]
+            lines += [f"    {s}: no Upstox price ({d['refused'].get(s, 'no reason kept')})" for s in a["missing"]]
+            lines += [f"    {s}: {name} has no price, perhaps suspended or renamed" for s in a["only_here"]]
+            lines += [f"    {s}: no price at either ({d['refused'].get(s, 'no reason kept')})" for s in a["neither"]]
+    read, day = {d["day"] for d in days}, days[0]["day"]
+    missed = [str(x) for n in range((days[-1]["day"] - day).days) if clock.is_session(x := day + timedelta(days=n)) and x not in read]
+    return "\n".join([*lines, *([f"Evenings without a reading: {len(missed)} ({', '.join(missed)})"] if missed else []), verdict(days)[1]])
 
 
 def main(arguments: list[str] | None = None) -> int:

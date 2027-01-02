@@ -65,7 +65,7 @@ class FakeFeed:
 
     def table(self) -> pd.DataFrame:
         names = list(self.prices["close"].columns)
-        return pd.DataFrame({"symbol": names, "turnover_rank": range(1, len(names) + 1), "series": "EQ", "suspect": False, "sessions": 320})
+        return pd.DataFrame({"symbol": names, "isin": [f"INE{n}" for n in names], "turnover_rank": range(1, len(names) + 1), "series": "EQ", "suspect": False, "sessions": 320})
 
     def load(self, through, extra=frozenset(), again=False) -> Panel:
         self.asked += 1

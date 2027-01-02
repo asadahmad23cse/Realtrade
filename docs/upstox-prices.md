@@ -26,9 +26,19 @@ The prices are in `data/upstox_daily.db`. The first reading is kept and never re
 
 Upstox may replace Yahoo only when all of this holds:
 
-- 10 sessions could be compared with NSE's official closes
-- at least 99% of those closes are within 0.1%, or one paisa for cheap shares. A share without an Upstox price counts as wrong
-- a person has looked at every listed difference
+- **10 usable sessions.** A session counts only if at least 400 shares were asked for and NSE's file has at least 95% of them.
+- **Close together.** The newest 10 usable sessions lie within 12 trading days.
+- **At least 99% agreement** for opens, highs, lows and closes, each on its own, within 0.1% or one paisa. A price that only one of them has counts as wrong.
+- **A person has looked at every listed point.** The report lists all of them.
+
+## When a price is refused
+
+These are never saved as that day's price. The report gives the reason:
+
+- the quote belongs to another day, or the share's last trade does, as with a suspended share
+- the quote names another share, or Upstox and NSE give different ISINs. After a split the ISIN can change, and this passes once newer NSE files are there
+- most shares' last trades are before 15:00, so the quotes stopped during the day. Then the whole reading is refused
+- a price is missing or impossible
 
 Agreement with Yahoo proves nothing, because Yahoo's close is often an estimate. So this needs NSE's daily files for the trial days, added by you in an allowed way. TradeVex doesn't download them.
 
@@ -47,3 +57,13 @@ Only a real connection can show these, so all tests used invented answers:
 - whether the evening quote is already the official close, also for shares that close in the auction
 - whether the quotes stay available until the next morning
 - whether older prices change after a split
+
+## Before the first connection
+
+1. Upstox has approved the account, and the read-only Analytics token is in `.env`. Not an order token.
+2. The Windows clock is synchronised, and at least 20 GB of disk space is free.
+3. A backup of `data/signal_ledger.db` exists.
+4. Between 08:00 and 09:10 on a trading day, `research/upstox_check.py --connect` shows no FAIL, and every REVIEW has been looked at. It doesn't test the evening quotes.
+5. `upstox: true` is set, and TradeVex was restarted outside market hours.
+6. After 18:00 the report shows one reading of about 500 shares. If it shows none, `data/tradevex.log` gives the reason. Set it back to `false` if the reason isn't clear.
+7. NSE's daily files for the trial days are added in an allowed way. Without them no session counts.
