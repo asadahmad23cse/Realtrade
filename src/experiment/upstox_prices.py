@@ -18,9 +18,13 @@ from urllib.parse import quote
 import pandas as pd
 import requests
 
+from src.experiment.corporate_actions import Action, parse_upstox
 from src.experiment.results_drift import Prices
+from src.risk.india_charges import IST
 
 API = "https://api.upstox.com/v3/historical-candle"
+ACTIONS = "https://api.upstox.com/v2/fundamentals"
+MARKET_INDEX = "NSE_INDEX|Nifty 500"
 INSTRUMENTS = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
 TOKEN = "UPSTOX_ANALYTICS_TOKEN"
 COLUMNS = ["time", "open", "high", "low", "close", "volume", "open_interest"]
@@ -37,6 +41,14 @@ def parse_candles(body: dict) -> pd.DataFrame:
     frame.index = pd.DatetimeIndex([pd.Timestamp(t[:10]) for t in frame.pop("time")])
     frame = frame[["open", "close", "volume"]].astype(float).sort_index()
     return frame[(frame["open"] > 0) & (frame["close"] > 0)]
+
+
+def parse_minutes(body: dict) -> pd.DataFrame:
+    if body.get("status") != "success":
+        raise PriceError(f"Upstox answered: {body.get('errors') or body.get('status')}")
+    frame = pd.DataFrame(body["data"]["candles"], columns=COLUMNS)
+    frame.index = pd.DatetimeIndex(pd.to_datetime(frame.pop("time"))) if len(frame) else pd.DatetimeIndex([], tz=IST)
+    return frame[["open", "close", "volume"]].astype(float).sort_index()
 
 
 def parse_instruments(raw: bytes) -> dict[str, str]:
@@ -59,7 +71,18 @@ class Upstox:
         return parse_instruments(response.content)
 
     def candles(self, key: str, start: date, end: date) -> pd.DataFrame:
-        url = f"{API}/{quote(key, safe='')}/days/1/{end}/{start}"
+        return parse_candles(self._get(f"{API}/{quote(key, safe='')}/days/1/{end}/{start}", key))
+
+    def minutes(self, key: str, day: date) -> pd.DataFrame:
+        return parse_minutes(self._get(f"{API}/{quote(key, safe='')}/minutes/1/{day}/{day}", key))
+
+    def actions(self, key: str) -> list[Action]:
+        try:
+            return parse_upstox(self._get(f"{ACTIONS}/{key.split('|')[1]}/corporate-actions", key))
+        except ValueError as exc:
+            raise PriceError(f"{key}: corporate actions unreadable: {exc}") from exc
+
+    def _get(self, url: str, key: str) -> dict:
         for attempt in range(4):
             try:
                 response = self._session.get(
@@ -68,7 +91,7 @@ class Upstox:
                 problem = type(exc).__name__
             else:
                 if response.status_code == 200:
-                    return parse_candles(response.json())
+                    return response.json()
                 if response.status_code in (401, 403):
                     raise PermissionError("Upstox refused the token. Create a new analytics token and update .env")
                 problem = f"HTTP {response.status_code}"

@@ -17,10 +17,13 @@ import numpy as np
 import pandas as pd
 from scipy.stats import t as student_t
 
+from src.experiment import corporate_actions
+from src.experiment.corporate_actions import Action
+from src.experiment.nse_calendar import CALENDAR, CalendarError
 from src.risk.india_charges import IST, delivery_charges, rates_on
 
 DESIGN = {
-    "version": 1,
+    "version": 2,
     "universe_size": 500,
     "turnover_sessions": 126,
     "covered_companies": 30,
@@ -45,7 +48,19 @@ DESIGN = {
     "decision_seasons": [4, 8],
     "best_events_removed": 10,
     "confidence": 0.95,
-    "secondary_confidence": 0.99,         # five secondary comparisons
+    "secondary_confidence": 1 - 0.05 / 7,  # arms C2, D, E, F, S, R and Claude's ranking
+    "average_ignores_moves_above": 0.25,  # one company's split must not shift the market average
+    # Minimum evidence. With 10% noise per trade, 100 trades give a standard error equal to the 1%
+    # hurdle; 40 in each of four seasons gives 0.8%, and no single season can carry the result.
+    "minimum_strong": 40,                 # per season
+    "minimum_others": 100,
+    "minimum_strong_weeks": 4,
+    "minimum_reported_share": 0.8,        # of the season's companies, so none are left out by choice
+    "maximum_missing_share": 0.1,         # of recorded events without a usable decision and outcome
+    "maximum_seasons": 10,                # calendar seasons, including those with too little evidence
+    # Secondary variant S: also counts the move after a market-hours announcement on the same day.
+    "close_time": "15:30",
+    "same_day_base_minutes": 15,          # oldest acceptable last trade before the announcement
     "resamples": 5000,
 }
 
@@ -60,32 +75,55 @@ class Prices:
     def __post_init__(self) -> None:
         # A date counts as a session only when at least half the companies traded.
         sessions = self.close.notna().mean(axis=1) >= 0.5
-        self.open, self.close = self.open[sessions].sort_index(), self.close[sessions].sort_index()
+        # Muhurat evenings trade for an hour; the calendar counts them as closed.
+        full = np.array([not CALENDAR.covers(d.date()) or CALENDAR.is_session(d.date()) for d in self.close.index], dtype=bool)
+        self.open, self.close = self.open[sessions & full].sort_index(), self.close[sessions & full].sort_index()
+
+    def check_calendar(self) -> None:
+        """Every NSE session in the covered years must be present, or sessions would be counted wrongly."""
+        days = self.close.index
+        for stamp in pd.bdate_range(days[0], days[-1]).union(days):
+            if CALENDAR.covers(stamp.date()) and CALENDAR.is_session(stamp.date()) != (stamp in days):
+                raise CalendarError(f"Prices and the NSE calendar disagree about {stamp.date()}")
 
 
 def at_ist(day: date, clock: str) -> datetime:
     return datetime.combine(day, time.fromisoformat(clock), IST)
 
 
-def next_weekday(day: date) -> date:
-    day += timedelta(days=1)
-    while day.weekday() >= 5:
-        day += timedelta(days=1)
-    return day
-
-
 def event_id(period: str, symbol: str) -> str:
     return f"{period}|{symbol}"
 
 
-def reaction_session(published: datetime, sessions: pd.DatetimeIndex) -> int | None:
-    """Position of the first session that opened after publication, or None if it hasn't traded yet."""
+def reaction_day(published: datetime) -> date:
+    """The first NSE session that opened after publication."""
     local = published.astimezone(IST)
     day = local.date()
     if local >= at_ist(day, DESIGN["entry_time"]):
         day += timedelta(days=1)
-    position = int(sessions.searchsorted(pd.Timestamp(day)))
-    return position if position < len(sessions) else None
+    return CALENDAR.session_on_or_after(day)
+
+
+def same_day_move(event: dict, minutes: pd.DataFrame | None) -> tuple[str, float]:
+    """
+    Move from the last trade before a market-hours announcement to that day's last trade.
+
+    minutes: one-minute bars indexed by start time. The starting price comes from a bar that had
+    ended when the results came out, so nothing that happened before the announcement is counted.
+    """
+    published = datetime.fromisoformat(event["published_at"]).astimezone(IST)
+    day = published.date()
+    if not CALENDAR.is_session(day) or not at_ist(day, DESIGN["entry_time"]) <= published < at_ist(day, DESIGN["close_time"]):
+        return "outside_hours", 0.0
+    if event.get("time_source") != "exchange":
+        return "unreliable_time", np.nan
+    if minutes is None or minutes.empty:
+        return "no_minutes", np.nan
+    ended = minutes.index + pd.Timedelta(minutes=1)
+    before = minutes[ended <= published]
+    if before.empty or published - ended[len(before) - 1] > timedelta(minutes=DESIGN["same_day_base_minutes"]):
+        return "no_clean_base", np.nan
+    return "ok", float(minutes["close"].iloc[-1] / before["close"].iloc[-1] - 1)
 
 
 def momentum(prices: Prices, position: int) -> pd.Series:
@@ -95,73 +133,110 @@ def momentum(prices: Prices, position: int) -> pd.Series:
     return prices.close.iloc[position - near] / prices.close.iloc[position - far] - 1
 
 
-def threshold(season: str, decisions: dict[str, dict]) -> float:
+def own_momentum(prices: Prices, key: str, position: int, actions: list[Action]) -> float:
+    """One company's momentum with its bonuses and splits put back. Missing if any of them is unclear."""
+    far, near = DESIGN["momentum_sessions"]
+    if position < far:
+        return np.nan
+    window = prices.close[key].iloc[position - far:position - near + 1]
+    total, value = window.iloc[-1] / window.iloc[0], 1.0
+    for ex_day in {a.ex_date for a in actions if a.kind != "dividend"}:
+        place = int(window.index.searchsorted(pd.Timestamp(ex_day)))
+        if 0 < place < len(window):
+            same_day = [a for a in actions if a.ex_date == ex_day]
+            pair = window.iloc[place - 1:place + 1]
+            factor = corporate_actions.share_factor(same_day, *pair) if pair.notna().all() else None
+            if factor is None:
+                return np.nan
+            value *= factor
+    return float(total * value - 1)
+
+
+def threshold(season: str, decisions: dict[str, dict], field: str = "reaction") -> float:
     """The bar for a strong reaction: fixed in the first season, then set by the season before."""
     earlier = sorted({d["season"] for d in decisions.values() if d["season"] < season})
-    reactions = [d["reaction"] for d in decisions.values()
-                 if earlier and d["season"] == earlier[-1] and d["status"] == "ok"]
+    reactions = [d[field] for d in decisions.values()
+                 if earlier and d["season"] == earlier[-1] and d["status"] == "ok" and d.get(field) is not None]
     return float(np.quantile(reactions, DESIGN["later_threshold_quantile"])) if reactions else DESIGN["first_season_threshold"]
 
 
-def decide(key: str, event: dict, universe: dict, prices: Prices, bar: float, now: datetime) -> dict | None:
+def decision_due(event: dict, prices: Prices, now: datetime) -> bool:
+    """True once the reaction session is over and its prices have arrived."""
+    day = reaction_day(datetime.fromisoformat(event["published_at"]))
+    return now >= at_ist(day, DESIGN["cutoff_time"]) and prices.close.index[-1].date() >= day
+
+
+def decide(event: dict, universe: dict, prices: Prices, bars: dict[str, float], now: datetime,
+           actions: list[Action] = (), minutes: pd.DataFrame | None = None,
+           index_minutes: pd.DataFrame | None = None) -> dict | None:
     """
     The locked decision for one results announcement, or None while its session isn't complete.
 
-    Written after the next session could have opened, it is marked late and never counts.
+    Written after the next NSE session has opened, it is marked late and never counts.
     """
-    published = datetime.fromisoformat(event["published_at"])
-    position = reaction_session(published, prices.close.index)
-    if position is None:
+    if not decision_due(event, prices, now):
         return None
-    day = prices.close.index[position].date()
-    if now < at_ist(day, DESIGN["cutoff_time"]):
-        return None
-    deadline = at_ist(next_weekday(day), DESIGN["entry_time"])
+    day = reaction_day(datetime.fromisoformat(event["published_at"]))
+    deadline = at_ist(CALENDAR.session_after(day), DESIGN["entry_time"])
     member = universe["companies"][event["symbol"]]
+    key = member["key"]
     out = {"season": event["period"], "symbol": event["symbol"], "session": day.isoformat(),
-           "deadline": deadline.isoformat(), "threshold": bar, "status": "ok"}
+           "deadline": deadline.isoformat(), "threshold": bars["reaction"],
+           "threshold_same_day": bars["reaction_same_day"], "status": "ok"}
     if now >= deadline:
         return {**out, "status": "late"}
-    moves = prices.close.iloc[position] / prices.close.iloc[position - 1] - 1 if position else None
-    own = np.nan if moves is None else moves.get(member["key"], np.nan)
-    if not np.isfinite(own):
+    position = prices.close.index.get_loc(pd.Timestamp(day))
+    if position == 0 or key not in prices.close:
         return {**out, "status": "no_price"}
-    past = momentum(prices, position)
-    reaction = float(own - moves.mean())
-    return {**out, "reaction": reaction, "strong": reaction >= bar, "covered": member["covered"],
-            "momentum_ok": bool(past.get(member["key"], np.nan) > past.median())}
+    previous, last = prices.close[key].iloc[position - 1], prices.close[key].iloc[position]
+    if not (np.isfinite(previous) and np.isfinite(last)):
+        return {**out, "status": "no_price"}
+    own = corporate_actions.day_move(list(actions), prices.close.index, position, previous, last)
+    if own is None:
+        return {**out, "status": "unclear_action"}
+    moves = prices.close.iloc[position] / prices.close.iloc[position - 1] - 1
+    market = float(moves[moves.abs() <= DESIGN["average_ignores_moves_above"]].mean())
+    past, mine = momentum(prices, position), own_momentum(prices, key, position, list(actions))
+    reaction = float(own - market)
+    out |= {"reaction": reaction, "strong": reaction >= bars["reaction"], "covered": member["covered"],
+            "momentum_ok": bool(mine > past.median())}
+
+    status, moved = same_day_move(event, minutes)
+    index_status, index_moved = same_day_move(event, index_minutes)
+    if status == "ok" and index_status != "ok":
+        status = "no_index_minutes"
+    combined = (1 + moved) * (1 + own) - (1 + index_moved) * (1 + market) if status in ("ok", "outside_hours") else None
+    return {**out, "same_day_status": status, "reaction_same_day": combined,
+            "strong_same_day": None if combined is None else bool(combined >= bars["reaction_same_day"])}
 
 
-def _leg(prices: Prices, key: str, start: int) -> dict | None:
-    """Return from one open to the open a holding period later. None while it is still running."""
-    opens, end = prices.open[key], start + DESIGN["holding_sessions"]
+def _leg(prices: Prices, key: str, start: int, actions: list[Action]) -> dict | None:
+    """Result from one open to the open a holding period later. None while it is still running."""
+    opens, closes = prices.open[key], prices.close[key]
     if start >= len(opens):
         return None
     if not np.isfinite(opens.iloc[start]):
         return {"status": "no_entry"}
+    dates = {"entry_session": opens.index[start].date().isoformat()}
+    end = start + DESIGN["holding_sessions"]
     last = end + DESIGN["vanished_wait_sessions"]
     for i in range(end, min(last, len(opens) - 1) + 1):
         if np.isfinite(opens.iloc[i]):
-            before = prices.close[key].iloc[start:i].ffill()
-            gaps = opens.iloc[start + 1:i + 1].to_numpy() / before.to_numpy() - 1
-            jump = bool(np.nanmax(np.abs(gaps)) > DESIGN["gap_needing_review"])
-            return {"status": "review" if jump else "ok", "entry": float(opens.iloc[start]), "exit": float(opens.iloc[i]),
-                    "entry_session": opens.index[start].date().isoformat(), "exit_session": opens.index[i].date().isoformat(),
-                    "gross": float(opens.iloc[i] / opens.iloc[start] - 1)}
+            result = corporate_actions.holding_return(actions, opens, closes, start, i, DESIGN["gap_needing_review"])
+            return {**dates, "exit_session": opens.index[i].date().isoformat(), **result}
     if len(opens) <= last:
         return None
-    return {"status": "ok", "vanished": True, "entry": float(opens.iloc[start]), "gross": DESIGN["vanished_return"],
-            "entry_session": opens.index[start].date().isoformat()}
+    return {**dates, "status": "ok", "vanished": True, "entry": float(opens.iloc[start]),
+            "gross": DESIGN["vanished_return"], "price_only": DESIGN["vanished_return"]}
 
 
-def settle(decision: dict, key: str, prices: Prices) -> dict | None:
+def settle(decision: dict, key: str, prices: Prices, actions: list[Action] = ()) -> dict | None:
     """Outcome for every reporter, traded or not, once both the normal and the delayed trade have ended."""
-    sessions = prices.open.index
-    position = sessions.get_indexer([pd.Timestamp(decision["session"])])[0]
+    position = prices.open.index.get_indexer([pd.Timestamp(decision["session"])])[0]
     if position < 0 or key not in prices.open:
         return None
-    normal = _leg(prices, key, position + 1)
-    delayed = _leg(prices, key, position + 1 + DESIGN["delay_sessions"])
+    normal = _leg(prices, key, position + 1, list(actions))
+    delayed = _leg(prices, key, position + 1 + DESIGN["delay_sessions"], list(actions))
     return None if normal is None or delayed is None else {"normal": normal, "delayed": delayed}
 
 
@@ -186,7 +261,7 @@ def assemble(decisions: dict, outcomes: dict, scores: dict, picks: dict, seed: s
         if decision["status"] != "ok" or outcome is None or outcome["normal"]["status"] != "ok":
             continue
         entry = date.fromisoformat(outcome["normal"]["entry_session"])
-        # The real entry can come before the next weekday when NSE holds a weekend session.
+        # The real entry comes earlier than planned if NSE held a session the calendar didn't list.
         deadline = min(datetime.fromisoformat(decision["deadline"]), at_ist(entry, DESIGN["entry_time"]))
         if decision["_at"] >= deadline:
             continue
@@ -196,7 +271,8 @@ def assemble(decisions: dict, outcomes: dict, scores: dict, picks: dict, seed: s
             "season": decision["season"], "session": decision["session"], "reaction": decision["reaction"],
             "strong": decision["strong"], "covered": decision["covered"], "momentum_ok": decision["momentum_ok"],
             "score": score, "picked": key in picks and picks[key]["_at"] < deadline,
-            "gross": outcome["normal"]["gross"],
+            "strong_same_day": decision.get("strong_same_day"),
+            "gross": outcome["normal"]["gross"], "price_only": outcome["normal"]["price_only"],
             "delayed_gross": delayed["gross"] if delayed["status"] == "ok" else np.nan,
             "net": outcome["normal"]["gross"] - round_trip_cost(DESIGN["slippage"], entry),
             "stressed_net": outcome["normal"]["gross"] - round_trip_cost(DESIGN["stress_slippage"], entry),
@@ -214,6 +290,8 @@ def assemble(decisions: dict, outcomes: dict, scores: dict, picks: dict, seed: s
     frame["C"], frame["C2"] = strong, strong & frame["covered"]
     frame["D"], frame["E"] = strong & frame["momentum_ok"], strong & (frame["score"] >= DESIGN["claude_minimum_score"])
     frame["F"], frame["R"] = frame["picked"], frame["random"]
+    frame["S"] = frame["strong_same_day"].eq(True)
+    frame["S_known"] = frame["strong_same_day"].notna()
     return frame
 
 
@@ -231,10 +309,10 @@ def advantage(frame: pd.DataFrame, chosen: pd.Series, net: str = "net", gross: s
     for _, season in data.groupby("season"):
         if season["chosen"].all() or not season["chosen"].any():
             continue
-        weeks = season.groupby("week").apply(lambda w: pd.Series({
-            "picked_sum": w.loc[w["chosen"], net].sum(), "picked": w["chosen"].sum(),
-            "other_sum": w.loc[~w["chosen"], gross].sum(), "others": (~w["chosen"]).sum()}), include_groups=False)
-        blocks.append(weeks.to_numpy(dtype=float))
+        picked = season["chosen"].to_numpy()
+        _, week = np.unique(season["week"].to_numpy(), return_inverse=True)
+        columns = (np.where(picked, season[net], 0.0), picked, np.where(picked, 0.0, season[gross]), ~picked)
+        blocks.append(np.column_stack([np.bincount(week, weights=c) for c in columns]))
     if not blocks:
         return None
 
@@ -244,7 +322,7 @@ def advantage(frame: pd.DataFrame, chosen: pd.Series, net: str = "net", gross: s
             return np.sum([p[0] for p in parts], axis=0) / np.sum([p[1] for p in parts], axis=0)
 
     rng = np.random.default_rng(20270102)
-    draws = estimate([b[rng.integers(0, len(b), (DESIGN["resamples"], len(b)))].sum(axis=1) for b in blocks])
+    draws = estimate([rng.multinomial(len(b), np.full(len(b), 1 / len(b)), DESIGN["resamples"]) @ b for b in blocks])
     draws = draws[np.isfinite(draws)]
     tail = (1 - (confidence or DESIGN["confidence"])) / 2
     centre = float(estimate([b.sum(axis=0, keepdims=True) for b in blocks])[0])
@@ -280,8 +358,45 @@ def claude_skill(frame: pd.DataFrame) -> dict | None:
             "high": float(np.nanquantile(draws, 1 - tail)), "scored": len(data)}
 
 
+def evidence_problems(frame: pd.DataFrame, seasons: int) -> dict[str, list[str]]:
+    """Why each season's evidence is too thin to judge. Counts only: returns play no part."""
+    problems = {}
+    for name, season in frame.groupby("season") if len(frame) else []:
+        strong = season["C"].astype(bool)
+        found = {
+            "strong reactions": (int(strong.sum()), DESIGN["minimum_strong"]),
+            "other reporters": (int((~strong).sum()), DESIGN["minimum_others"]),
+            "weeks with strong reactions": (season.loc[strong, "week"].nunique(), DESIGN["minimum_strong_weeks"]),
+        }
+        short = [f"{have} {what}, {need} needed" for what, (have, need) in found.items() if have < need]
+        if short:
+            problems[str(name)] = short
+    present = frame["season"].nunique() if len(frame) else 0
+    if present != seasons:
+        problems["all"] = [f"{present} seasons have results, {seasons} needed"]
+    return problems
+
+
+def sensitivities(frame: pd.DataFrame) -> dict:
+    """The primary result under other reasonable choices. None of these can change the decision."""
+    other = frame.assign(price_net=frame["price_only"] - (frame["gross"] - frame["net"]),
+                         late_net=frame["delayed_gross"] - (frame["gross"] - frame["net"]))
+    return {
+        "same_costs_for_both_groups": advantage(other, other["C"], net="net", gross="net"),
+        "no_costs_for_either_group": advantage(other, other["C"], net="gross", gross="gross"),
+        "without_dividends": advantage(other, other["C"], net="price_net", gross="price_only"),
+        "one_day_late": advantage(other, other["C"], net="late_net", gross="delayed_gross"),
+    }
+
+
 def verdict(frame: pd.DataFrame, seasons: int) -> dict:
-    """Apply the registered decision rules. Only the listed season counts can produce a decision."""
+    """
+    Apply the registered decision rules. Only the listed season counts can produce a decision,
+    and every one of those seasons must hold enough evidence by itself.
+    """
+    problems = evidence_problems(frame, seasons)
+    if problems:
+        return {"decision": "insufficient evidence", "problems": problems, "primary": None}
     main = advantage(frame, frame["C"])
     if main is None:
         return {"decision": "no events", "primary": None}
@@ -294,8 +409,6 @@ def verdict(frame: pd.DataFrame, seasons: int) -> dict:
     trimmed = frame.drop(index=best)
     checks["double_slippage"] = advantage(frame, frame["C"], net="stressed_net")
     checks["without_best"] = advantage(trimmed, trimmed["C"])
-    later = frame.assign(delayed_net=frame["delayed_gross"] - (frame["gross"] - frame["net"]))
-    checks["one_day_late"] = advantage(later, later["C"], net="delayed_net", gross="delayed_gross")
     robust = all(checks[name] and checks[name]["advantage"] > 0 for name in ("double_slippage", "without_best"))
     if main["advantage"] >= DESIGN["minimum_advantage"] and main["low"] > 0 and robust:
         decision = "pass to extended paper trading"

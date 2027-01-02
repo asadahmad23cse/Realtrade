@@ -1,0 +1,324 @@
+{
+  "seed": 20270102,
+  "reporters": 500,
+  "company_noise": 0.1,
+  "cost": 0.0055,
+  "double_slippage_cost": 0.0085,
+  "design": {
+    "version": 2,
+    "universe_size": 500,
+    "turnover_sessions": 126,
+    "covered_companies": 30,
+    "first_season_threshold": 0.04,
+    "later_threshold_quantile": 0.8,
+    "cutoff_time": "18:30",
+    "entry_time": "09:15",
+    "holding_sessions": 20,
+    "delay_sessions": 1,
+    "slippage": 0.0015,
+    "stress_slippage": 0.003,
+    "trade_value": 50000,
+    "momentum_sessions": [
+      252,
+      21
+    ],
+    "claude_minimum_score": 4,
+    "vanished_wait_sessions": 20,
+    "vanished_return": -0.3,
+    "gap_needing_review": 0.15,
+    "season_open_days": 75,
+    "minimum_advantage": 0.01,
+    "futility_advantage": -0.01,
+    "futility_seasons": 2,
+    "decision_seasons": [
+      4,
+      8
+    ],
+    "best_events_removed": 10,
+    "confidence": 0.95,
+    "secondary_confidence": 0.9928571428571429,
+    "average_ignores_moves_above": 0.25,
+    "minimum_strong": 40,
+    "minimum_others": 100,
+    "minimum_strong_weeks": 4,
+    "minimum_reported_share": 0.8,
+    "maximum_missing_share": 0.1,
+    "maximum_seasons": 10,
+    "close_time": "15:30",
+    "same_day_base_minutes": 15,
+    "resamples": 5000
+  },
+  "code": {
+    "research/results_drift.py": "9a1b092fcfeb072bdce7d39b350f73f7f30371be2cc5e7f6b0ef5c70605edfdb",
+    "src/experiment/corporate_actions.py": "88da1626c8ed8b179e07b6869befa54e9d396c8a8743e9dc28537e3d050d95a4",
+    "src/experiment/fingerprint.py": "3c18b0c38955c3f730ab1589ae41bbe07102de924cb38740965ccf1a0606f083",
+    "src/experiment/journal.py": "9b7ff4a8fbda848eb6fcafcfac9362a745493304350b6b0b3c4dfd9322d3f578",
+    "src/experiment/nse_calendar.py": "77c72c771ec078b1178b0628374d701da873eed03350934581fd442f82f47318",
+    "src/experiment/results_drift.py": "0a786c3c8603cd7427093cd9cbd37ad56c92aec968825937dbe1bb7403b2a318",
+    "src/experiment/upstox_prices.py": "f4d680f822278d665802e054de1256e203bc61bd5b908c9297a7d35a43903469",
+    "src/risk/india_charges.py": "821095ea932ffcedbab401eb75482540ea358df753f4e8914baaddf0efe9b208"
+  },
+  "versions": {
+    "python": "3.13.5",
+    "numpy": "2.4.3",
+    "pandas": "3.0.1",
+    "scipy": "1.17.1"
+  },
+  "results": {
+    "no edge before costs": {
+      "assumptions": {
+        "net": -0.0055,
+        "together": 0.012,
+        "between": 0.0,
+        "fat_tails": false,
+        "strong": 0.2,
+        "only_first": false,
+        "runs": 2000
+      },
+      "stopped_after_2": 0.382,
+      "pass_at_4": 0.006,
+      "fail_at_4": 0.3455,
+      "insufficient_evidence": 0.0,
+      "pass_by_8": 0.008,
+      "range_holds_truth_at_4": 0.956
+    },
+    "no edge after costs": {
+      "assumptions": {
+        "net": 0.0,
+        "together": 0.012,
+        "between": 0.0,
+        "fat_tails": false,
+        "strong": 0.2,
+        "only_first": false,
+        "runs": 2000
+      },
+      "stopped_after_2": 0.23,
+      "pass_at_4": 0.0205,
+      "fail_at_4": 0.3035,
+      "insufficient_evidence": 0.0,
+      "pass_by_8": 0.0385,
+      "range_holds_truth_at_4": 0.9625
+    },
+    "no edge after costs, strong stocks independent": {
+      "assumptions": {
+        "net": 0.0,
+        "together": 0.0,
+        "between": 0.0,
+        "fat_tails": false,
+        "strong": 0.2,
+        "only_first": false,
+        "runs": 2000
+      },
+      "stopped_after_2": 0.103,
+      "pass_at_4": 0.0165,
+      "fail_at_4": 0.392,
+      "insufficient_evidence": 0.0,
+      "pass_by_8": 0.0215,
+      "range_holds_truth_at_4": 0.968
+    },
+    "no edge after costs, strong stocks move together a lot": {
+      "assumptions": {
+        "net": 0.0,
+        "together": 0.02,
+        "between": 0.0,
+        "fat_tails": false,
+        "strong": 0.2,
+        "only_first": false,
+        "runs": 2000
+      },
+      "stopped_after_2": 0.3235,
+      "pass_at_4": 0.02,
+      "fail_at_4": 0.2225,
+      "insufficient_evidence": 0.0,
+      "pass_by_8": 0.0405,
+      "range_holds_truth_at_4": 0.961
+    },
+    "no edge after costs, edge varies 2% by season": {
+      "assumptions": {
+        "net": 0.0,
+        "together": 0.012,
+        "between": 0.02,
+        "fat_tails": false,
+        "strong": 0.2,
+        "only_first": false,
+        "runs": 2000
+      },
+      "stopped_after_2": 0.307,
+      "pass_at_4": 0.0255,
+      "fail_at_4": 0.2555,
+      "insufficient_evidence": 0.0,
+      "pass_by_8": 0.0445,
+      "range_holds_truth_at_4": 0.945
+    },
+    "no edge after costs, fat tails": {
+      "assumptions": {
+        "net": 0.0,
+        "together": 0.012,
+        "between": 0.0,
+        "fat_tails": true,
+        "strong": 0.2,
+        "only_first": false,
+        "runs": 2000
+      },
+      "stopped_after_2": 0.235,
+      "pass_at_4": 0.0215,
+      "fail_at_4": 0.3005,
+      "insufficient_evidence": 0.0,
+      "pass_by_8": 0.0405,
+      "range_holds_truth_at_4": 0.9585
+    },
+    "+8% in the first season only": {
+      "assumptions": {
+        "net": 0.08,
+        "together": 0.012,
+        "between": 0.0,
+        "fat_tails": false,
+        "strong": 0.2,
+        "only_first": true,
+        "runs": 1000
+      },
+      "stopped_after_2": 0.002,
+      "pass_at_4": 0.002,
+      "fail_at_4": 0.053,
+      "insufficient_evidence": 0.0,
+      "pass_by_8": 0.003,
+      "range_holds_truth_at_4": null
+    },
+    "+1%": {
+      "assumptions": {
+        "net": 0.01,
+        "together": 0.012,
+        "between": 0.0,
+        "fat_tails": false,
+        "strong": 0.2,
+        "only_first": false,
+        "runs": 1000
+      },
+      "stopped_after_2": 0.063,
+      "pass_at_4": 0.092,
+      "fail_at_4": 0.112,
+      "insufficient_evidence": 0.0,
+      "pass_by_8": 0.278,
+      "range_holds_truth_at_4": 0.969
+    },
+    "+2%": {
+      "assumptions": {
+        "net": 0.02,
+        "together": 0.012,
+        "between": 0.0,
+        "fat_tails": false,
+        "strong": 0.2,
+        "only_first": false,
+        "runs": 1000
+      },
+      "stopped_after_2": 0.021,
+      "pass_at_4": 0.305,
+      "fail_at_4": 0.018,
+      "insufficient_evidence": 0.0,
+      "pass_by_8": 0.725,
+      "range_holds_truth_at_4": 0.966
+    },
+    "+3%": {
+      "assumptions": {
+        "net": 0.03,
+        "together": 0.012,
+        "between": 0.0,
+        "fat_tails": false,
+        "strong": 0.2,
+        "only_first": false,
+        "runs": 1000
+      },
+      "stopped_after_2": 0.006,
+      "pass_at_4": 0.551,
+      "fail_at_4": 0.003,
+      "insufficient_evidence": 0.0,
+      "pass_by_8": 0.951,
+      "range_holds_truth_at_4": 0.952
+    },
+    "+4%": {
+      "assumptions": {
+        "net": 0.04,
+        "together": 0.012,
+        "between": 0.0,
+        "fat_tails": false,
+        "strong": 0.2,
+        "only_first": false,
+        "runs": 1000
+      },
+      "stopped_after_2": 0.0,
+      "pass_at_4": 0.759,
+      "fail_at_4": 0.0,
+      "insufficient_evidence": 0.0,
+      "pass_by_8": 0.998,
+      "range_holds_truth_at_4": 0.95
+    },
+    "+2%, strong stocks independent": {
+      "assumptions": {
+        "net": 0.02,
+        "together": 0.0,
+        "between": 0.0,
+        "fat_tails": false,
+        "strong": 0.2,
+        "only_first": false,
+        "runs": 1000
+      },
+      "stopped_after_2": 0.0,
+      "pass_at_4": 0.67,
+      "fail_at_4": 0.0,
+      "insufficient_evidence": 0.0,
+      "pass_by_8": 0.991,
+      "range_holds_truth_at_4": 0.976
+    },
+    "+2%, edge varies 2% by season": {
+      "assumptions": {
+        "net": 0.02,
+        "together": 0.012,
+        "between": 0.02,
+        "fat_tails": false,
+        "strong": 0.2,
+        "only_first": false,
+        "runs": 1000
+      },
+      "stopped_after_2": 0.073,
+      "pass_at_4": 0.179,
+      "fail_at_4": 0.048,
+      "insufficient_evidence": 0.0,
+      "pass_by_8": 0.467,
+      "range_holds_truth_at_4": 0.943
+    },
+    "+3%, only 9% of reactions strong": {
+      "assumptions": {
+        "net": 0.03,
+        "together": 0.012,
+        "between": 0.0,
+        "fat_tails": false,
+        "strong": 0.09,
+        "only_first": false,
+        "runs": 1000
+      },
+      "stopped_after_2": 0.007,
+      "pass_at_4": 0.425,
+      "fail_at_4": 0.004,
+      "insufficient_evidence": 0.186,
+      "pass_by_8": 0.718,
+      "range_holds_truth_at_4": 0.965
+    },
+    "+3%, only 6% of reactions strong": {
+      "assumptions": {
+        "net": 0.03,
+        "together": 0.012,
+        "between": 0.0,
+        "fat_tails": false,
+        "strong": 0.06,
+        "only_first": false,
+        "runs": 1000
+      },
+      "stopped_after_2": 0.0,
+      "pass_at_4": 0.0,
+      "fail_at_4": 0.0,
+      "insufficient_evidence": 1.0,
+      "pass_by_8": 0.0,
+      "range_holds_truth_at_4": null
+    }
+  }
+}

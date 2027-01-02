@@ -21,13 +21,15 @@ Results published before this step finishes are refused.
 Save new announcements as a CSV file, then run `python research/results_drift.py events results.csv`
 
 ```csv
-symbol,period,published_at,source,link
-EXAMPLE,2026-12-31,2027-01-14T18:05:00+05:30,exchange filing,https://...
+symbol,period,published_at,source,link,time_source
+EXAMPLE,2026-12-31,2027-01-14T18:05:00+05:30,exchange filing,https://...,exchange
 ```
 
 - Use the time the exchange published the results, not a news article's time.
 - Include **every** company that reported, good or bad. Adding only interesting ones ruins the test.
+- Write `exchange` under `time_source` only when the time comes from the exchange's own notice. Otherwise leave it empty: the event still counts for the main test.
 - Rows with only a date are refused.
+- At least 400 of the 500 companies must be recorded, or the season doesn't count.
 
 To include Claude, run its scores file with `scores` ([instructions for Claude](2027-01-results-drift-claude-prompt.md)). Arm F uses `picks` with a list of `event_id`, `reason` and `model`, from a separate chat that has not seen this project.
 
@@ -43,7 +45,19 @@ It downloads prices, locks yesterday's decisions and records finished trades. A 
 
 `python research/results_drift.py resolve "2026-12-31|EXAMPLE" 2 2027-02-03 "1:1 bonus, exchange notice"`
 
-Use `1` if it was a genuine price move.
+Use `1` if it was a genuine price move. Add `--dividends 3.5` only if the recorded dividend per share is wrong.
+
+## Trading calendar
+
+`src/experiment/nse_holidays.json` holds NSE's 2027 holidays. Each December, add the next year from NSE's circular. If NSE announces an extra holiday or a weekend session, add it with the circular's number. `daily` stops with a clear message if the calendar and the prices disagree.
+
+## If the code needs a correction
+
+After registration, any edit to the calculations blocks every command. Commit the correction, then record why:
+
+`python research/results_drift.py amend "Corrected the exit date for suspended shares"`
+
+Every later report shows that reason.
 
 ## Proof that nothing was changed
 

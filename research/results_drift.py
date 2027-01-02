@@ -7,7 +7,8 @@ Daily commands for the quarterly-results paper experiment. Nothing here can plac
     python research/results_drift.py scores scores.json          evening: lock Claude's scores (arm E)
     python research/results_drift.py picks picks.json            evening: lock Claude's own picks (arm F)
     python research/results_drift.py daily                       08:00 on trading days, before 09:15
-    python research/results_drift.py resolve EVENT FACTOR EX_DATE SOURCE  correct a split or bonus
+    python research/results_drift.py resolve EVENT FACTOR EX_DATE SOURCE  confirm a split, bonus or price jump
+    python research/results_drift.py amend REASON                record a code correction after registration
     python research/results_drift.py report
 
 Guide: docs/research/2027-01-results-drift-guide.md
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import subprocess
 import sys
@@ -29,26 +31,49 @@ sys.path.insert(0, str(ROOT))
 import pandas as pd
 
 from src.experiment import results_drift as drift
+from src.experiment.fingerprint import code_fingerprint, rate_rows, versions
 from src.experiment.journal import Journal, JournalError
+from src.experiment.nse_calendar import CALENDAR
 from src.experiment.results_drift import DESIGN
-from src.experiment.upstox_prices import Upstox, to_prices
+from src.experiment.upstox_prices import MARKET_INDEX, PriceError, Upstox, to_prices
 from src.risk.india_charges import IST
 
 JOURNAL = ROOT / "data/experiment/results_drift.db"
 HEADS = ROOT / "research_log/results_drift_heads.txt"
 
 
-def registration(journal: Journal) -> dict:
+def registration(journal: Journal, allow_changed_code: bool = False) -> dict:
+    """The registered design. Refuses to continue if the rules, calculations or past tax rates differ from it."""
     found = journal.read("registration").get("design")
     if found is None:
         raise JournalError("The experiment isn't registered yet: run `register` first")
     if found["design"] != DESIGN:
         raise JournalError("The rules changed after registration. Restore them, or start a new journal")
+    if rate_rows()[:len(found["rates"])] != found["rates"]:
+        raise JournalError("A tax rate that was already registered has changed. Add a new row instead")
+    accepted = [found, *journal.read("amendment").values()][-1]["code"]
+    current = code_fingerprint()
+    if current != accepted and not allow_changed_code:
+        changed = sorted(name for name in current if current[name] != accepted.get(name))
+        raise JournalError(f"Calculation code changed after registration: {', '.join(changed)}. Restore it, or record why with `amend`")
     return found
 
 
 def register(journal: Journal, now: datetime, commit: str) -> bool:
-    return journal.add("registration", "design", {"design": DESIGN, "commit": commit}, now)
+    if journal.read("registration"):
+        registration(journal)
+        return False
+    return journal.add("registration", "design", {
+        "design": DESIGN, "code": code_fingerprint(), "rates": rate_rows(), "versions": versions(), "commit": commit}, now)
+
+
+def amend(journal: Journal, reason: str, now: datetime, commit: str) -> None:
+    """Accept corrected code. The reason stays in the journal and in every report."""
+    registration(journal, allow_changed_code=True)
+    if len(reason.strip()) < 10:
+        raise ValueError("Explain the correction")
+    journal.add("amendment", str(len(journal.read("amendment")) + 1),
+                {"reason": reason.strip(), "code": code_fingerprint(), "versions": versions(), "commit": commit}, now)
 
 
 def check_history(journal: Journal, heads: Path) -> tuple[int, str]:
@@ -114,6 +139,7 @@ def add_events(journal: Journal, rows: list[dict], now: datetime) -> dict[str, s
             symbol, period = row["symbol"].strip().upper(), quarter_end(row["period"].strip())
             published = datetime.fromisoformat(row["published_at"].strip())
             source, link = row["source"].strip(), (row.get("link") or "").strip()
+            time_source = (row.get("time_source") or "").strip().lower()
         except (KeyError, ValueError, AttributeError, TypeError) as exc:
             refused[name] = f"unreadable: {exc}"
             continue
@@ -136,7 +162,8 @@ def add_events(journal: Journal, rows: list[dict], now: datetime) -> dict[str, s
             if datetime.fromisoformat(known[key]["published_at"]) != published:
                 refused[name] = "already recorded with another time; the first record stands"
         else:
-            payload = {"symbol": symbol, "period": period, "published_at": published.isoformat(), "source": source, "link": link}
+            payload = {"symbol": symbol, "period": period, "published_at": published.isoformat(), "source": source, "link": link,
+                       "time_source": time_source}
             journal.add("event", key, payload, now)
             known[key] = payload
     return refused
@@ -197,103 +224,187 @@ def waiting(journal: Journal) -> tuple[dict, dict]:
             {k: d for k, d in decisions.items() if d["status"] == "ok" and k not in outcomes})
 
 
-def daily(journal: Journal, fetch, clock) -> dict[str, int]:
+def daily(journal: Journal, source, clock) -> dict[str, int]:
     """
     Lock decisions for finished sessions and record outcomes for finished trades.
 
-    fetch(keys) must return Prices for the season's companies. clock() gives the current time and is
-    read at each write, because fetching takes minutes and a decision after the open must count as late.
+    source: prices(keys), actions(key) and minutes(key, day), as in `Live` below.
+    clock() gives the current time and is read at each write, because fetching takes minutes and
+    a decision after the open must count as late.
     """
     registration(journal)
     undecided, unsettled = waiting(journal)
-    counts = {"decided": 0, "strong": 0, "late": 0, "no_price": 0, "settled": 0, "needs_review": 0}
-    universes = journal.read("universe")
+    counts = dict.fromkeys(("decided", "strong", "late", "no_price", "unclear_action", "settled", "needs_review", "no_actions"), 0)
+    content = json.dumps(CALENDAR.years, sort_keys=True)
+    journal.add("calendar", hashlib.sha256(content.encode()).hexdigest(), {"years": CALENDAR.years}, clock())
+    universes, index_minutes = journal.read("universe"), {}
+
+    def minutes(key: str, day: date):
+        try:
+            return source.minutes(key, day)
+        except PriceError:
+            return None  # only the secondary same-day variant needs these
+
     for season in sorted({e["period"] for e in undecided.values()} | {d["season"] for d in unsettled.values()}):
         universe = universes[season]
-        prices = fetch([c["key"] for c in universe["companies"].values()])
-        bar = drift.threshold(season, journal.read("decision"))
+        prices = source.prices([c["key"] for c in universe["companies"].values()])
+        prices.check_calendar()
+        past = journal.read("decision")
+        bars = {field: drift.threshold(season, past, field) for field in ("reaction", "reaction_same_day")}
         for key, event in undecided.items():
-            if event["period"] != season:
+            if event["period"] != season or not drift.decision_due(event, prices, clock()):
                 continue
+            instrument = universe["companies"][event["symbol"]]["key"]
             now = clock()
-            decision = drift.decide(key, event, universe, prices, bar, now)
-            if decision:
-                journal.add("decision", key, decision, now)
-                counts["decided"] += decision["status"] == "ok"
-                counts["strong"] += decision.get("strong", False)
-                counts["late"] += decision["status"] == "late"
-                counts["no_price"] += decision["status"] == "no_price"
+            decision = drift.decide(event, universe, prices, bars, now)
+            if decision["status"] not in ("late", "no_price"):
+                own = market = None
+                if drift.same_day_move(event, None)[0] == "no_minutes":  # published in market hours, exact time known
+                    day = datetime.fromisoformat(event["published_at"]).astimezone(IST).date()
+                    own = minutes(instrument, day)
+                    if day not in index_minutes:
+                        index_minutes[day] = minutes(MARKET_INDEX, day)
+                    market = index_minutes[day]
+                try:
+                    actions = source.actions(instrument)
+                except PriceError:
+                    counts["no_actions"] += 1  # tried again next run; after the deadline it is recorded as late
+                    continue
+                now = clock()
+                decision = drift.decide(event, universe, prices, bars, now, actions, own, market)
+            journal.add("decision", key, decision, now)
+            counts["strong"] += decision.get("strong", False)
+            counts["decided" if decision["status"] == "ok" else decision["status"]] += 1
         for key, decision in unsettled.items():
-            if decision["season"] != season:
+            instrument = universe["companies"][decision["symbol"]]["key"]
+            if decision["season"] != season or drift.settle(decision, instrument, prices) is None:
                 continue
-            outcome = drift.settle(decision, universe["companies"][decision["symbol"]]["key"], prices)
-            if outcome:
-                journal.add("outcome", key, outcome, clock())
-                counts["settled"] += 1
-                counts["needs_review"] += "review" in (outcome["normal"]["status"], outcome["delayed"]["status"])
+            try:
+                outcome = drift.settle(decision, instrument, prices, source.actions(instrument))
+            except PriceError:
+                counts["no_actions"] += 1
+                continue
+            journal.add("outcome", key, outcome, clock())
+            counts["settled"] += 1
+            counts["needs_review"] += needs_review(outcome)
     return counts
 
 
+def needs_review(outcome: dict) -> bool:
+    return "review" in (outcome["normal"]["status"], outcome["delayed"]["status"])
+
+
 def resolved_outcomes(journal: Journal) -> dict[str, dict]:
-    """Outcomes with each confirmed split or bonus applied."""
+    """Outcomes with each confirmed split, bonus or price jump applied."""
     outcomes = journal.read("outcome")
     for key, fix in journal.read("correction").items():
         for leg in ("normal", "delayed"):
             item = outcomes[key][leg]
             if item["status"] == "review":
-                factor = fix["factor"] if item["entry_session"] < fix["ex_date"] <= item["exit_session"] else 1.0
-                outcomes[key][leg] = {**item, "status": "ok", "gross": item["exit"] * factor / item["entry"] - 1}
+                inside = item["entry_session"] < fix["ex_date"] <= item["exit_session"]
+                factor = fix["factor"] if inside else 1.0
+                paid = item["dividends"] if fix["dividends"] is None or not inside else fix["dividends"]
+                outcomes[key][leg] = {**item, "status": "ok", "gross": (item["exit"] * factor + paid) / item["entry"] - 1,
+                                      "price_only": item["exit"] * factor / item["entry"] - 1}
     return outcomes
 
 
-def resolve(journal: Journal, key: str, factor: float, ex_date: str, source: str, now: datetime) -> None:
-    """factor: shares held after the action for each share before (2 for a 1:1 bonus, 1 for a genuine price move)."""
+def resolve(journal: Journal, key: str, factor: float, ex_date: str, source: str, now: datetime,
+            dividends: float | None = None) -> None:
+    """
+    factor: shares held after the action for each share before (2 for a 1:1 bonus, 1 for a genuine price move).
+    dividends: rupees received per original share, only if the recorded amount is wrong.
+    """
     registration(journal)
     outcome = journal.read("outcome").get(key)
-    if outcome is None or "review" not in (outcome["normal"]["status"], outcome["delayed"]["status"]):
+    if outcome is None or not needs_review(outcome):
         raise ValueError(f"{key} has nothing to review")
-    if not 0 < factor <= 100 or not source.strip():
+    if not 0 < factor <= 100 or not source.strip() or (dividends is not None and dividends < 0):
         raise ValueError("Give a positive factor and the source that confirms it")
-    journal.add("correction", key, {"factor": factor, "ex_date": date.fromisoformat(ex_date).isoformat(), "source": source}, now)
+    journal.add("correction", key, {"factor": factor, "ex_date": date.fromisoformat(ex_date).isoformat(),
+                                    "dividends": dividends, "source": source}, now)
 
 
 def report(journal: Journal, now: datetime) -> dict:
     """
     Progress, without results until a registered decision point.
 
-    Looking at returns early tempts anyone to stop or change rules at a lucky moment.
+    Looking at returns early tempts anyone to stop or change rules at a lucky moment. A finished season
+    with too little evidence doesn't count towards the decision points; that is judged from counts only.
     """
     seed = registration(journal)["_at"].isoformat()
     undecided, unsettled = waiting(journal)
     decisions, outcomes = journal.read("decision"), resolved_outcomes(journal)
-    scores, seasons, complete = journal.read("score"), {}, []
-    for season in sorted(journal.read("universe")):
+    events, scores, picks, universes = (journal.read(kind) for kind in ("event", "score", "pick", "universe"))
+    frame = drift.assemble(decisions, outcomes, scores, picks, seed)
+    seasons, finished, counted = {}, 0, []
+    earlier_done = True
+    for season in sorted(universes):
         mine = {k: d for k, d in decisions.items() if d["season"] == season}
-        review = [k for k in mine if k in outcomes and "review" in (outcomes[k]["normal"]["status"], outcomes[k]["delayed"]["status"])]
-        pending = sum(k.startswith(season) for k in undecided) + sum(k.startswith(season) for k in unsettled)
+        recorded = sum(e["period"] == season for e in events.values())
+        review = [k for k in mine if k in outcomes and needs_review(outcomes[k])]
+        pending = sum(e["period"] == season for e in undecided.values()) + sum(d["season"] == season for d in unsettled.values())
+        statuses = [d["status"] for d in mine.values()]
+        usable = frame[frame["season"] == season] if len(frame) else frame
         seasons[season] = {
-            "events": sum(k.startswith(season) for k in journal.read("event")),
+            "companies": len(universes[season]["companies"]), "events": recorded, "usable": len(usable),
             "strong": sum(d.get("strong", False) for d in mine.values()),
-            "late": sum(d["status"] == "late" for d in mine.values()),
-            "no_price": sum(d["status"] == "no_price" for d in mine.values()),
+            **{name: statuses.count(name) for name in ("late", "no_price", "unclear_action")},
+            "could_not_buy": sum(k in outcomes and outcomes[k]["normal"]["status"] == "no_entry" for k in mine),
             "scored": sum(k in scores for k in mine), "waiting": pending, "needs_review": review}
         over = now.astimezone(IST).date() > date.fromisoformat(season) + timedelta(days=DESIGN["season_open_days"])
-        if over and mine and not pending and not review and len(complete) == len(seasons) - 1:
-            complete.append(season)
-    out = {"seasons": seasons, "complete": len(complete), "result": None}
-    points = [n for n in (DESIGN["futility_seasons"], *DESIGN["decision_seasons"]) if n <= len(complete)]
+        earlier_done = earlier_done and over and not pending and not review
+        if not earlier_done:
+            continue
+        finished += 1
+        problems = drift.evidence_problems(usable, 1)
+        short = [line for lines in problems.values() for line in lines]
+        if recorded < DESIGN["minimum_reported_share"] * len(universes[season]["companies"]):
+            short.append("too few of the season's companies were recorded")
+        if recorded and len(usable) < (1 - DESIGN["maximum_missing_share"]) * recorded:
+            short.append("too many recorded events have no usable result")
+        seasons[season]["too_little_evidence"] = short
+        if not short:
+            counted.append(season)
+    out = {"seasons": seasons, "finished": finished, "counted": len(counted), "result": None,
+           "amendments": [a["reason"] for a in journal.read("amendment").values()]}
+    points = [n for n in (DESIGN["futility_seasons"], *DESIGN["decision_seasons"]) if n <= len(counted)]
     if points:
-        used = complete[:points[-1]]
-        frame = drift.assemble({k: d for k, d in decisions.items() if d["season"] in used}, outcomes, scores, journal.read("pick"), seed)
-        result = drift.verdict(frame, len(used)) if not frame.empty else {"decision": "no events"}
+        used = counted[:points[-1]]
+        chosen = frame[frame["season"].isin(used)]
+        result = drift.verdict(chosen, len(used))
         if len(used) == DESIGN["futility_seasons"]:
             result = {"decision": result["decision"]}
         else:
-            result["arms"] = {arm: drift.advantage(frame, frame[arm], confidence=DESIGN["secondary_confidence"])
-                              for arm in ("C", "C2", "D", "E", "F", "R")}
-            result["claude_skill"] = drift.claude_skill(frame)
+            level = DESIGN["secondary_confidence"]
+            result["arms"] = {arm: drift.advantage(chosen, chosen[arm], confidence=level) for arm in ("C", "C2", "D", "E", "F", "R")}
+            known = chosen[chosen["S_known"]]
+            result["arms"]["S"] = drift.advantage(known, known["S"], confidence=level)
+            result["same_day_unknown"] = int((~chosen["S_known"]).sum())
+            result["claude_skill"] = drift.claude_skill(chosen)
+            result["sensitivity"] = drift.sensitivities(chosen)
         out["result"] = {"seasons_used": used, **result}
+    if finished >= DESIGN["maximum_seasons"] and len(counted) < DESIGN["decision_seasons"][-1]:
+        out["stop"] = "insufficient evidence after the maximum number of seasons: stop"
     return out
+
+
+class Live:
+    """Reads Upstox up to yesterday. Read-only."""
+
+    def __init__(self, today: date):
+        self.api, self.today, self._actions = Upstox(), today, {}
+
+    def prices(self, keys: list[str]):
+        return to_prices(self.api.history(keys, self.today - timedelta(days=400), self.today - timedelta(days=1)), keys)
+
+    def actions(self, key: str):
+        if key not in self._actions:
+            self._actions[key] = self.api.actions(key)
+        return self._actions[key]
+
+    def minutes(self, key: str, day: date):
+        return self.api.minutes(key, day)
 
 
 def main() -> None:
@@ -308,6 +419,8 @@ def main() -> None:
         commands.add_parser(name).add_argument("file", type=Path)
     fix = commands.add_parser("resolve")
     fix.add_argument("event"), fix.add_argument("factor", type=float), fix.add_argument("ex_date"), fix.add_argument("source")
+    fix.add_argument("--dividends", type=float)
+    commands.add_parser("amend").add_argument("reason")
     args = parser.parse_args()
 
     def clock() -> datetime:
@@ -318,8 +431,8 @@ def main() -> None:
     journal = Journal(JOURNAL)
     check_history(journal, HEADS)
     out: object = None
+    commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
     if args.command == "register":
-        commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
         out = "registered" if register(journal, now, commit) else "already registered"
     elif args.command == "universe":
         registration(journal)
@@ -334,11 +447,12 @@ def main() -> None:
         rows = json.loads(args.file.read_text(encoding="utf-8"))
         out = {"refused": (add_scores if args.command == "scores" else add_picks)(journal, rows, now)}
     elif args.command == "daily":
-        def fetch(keys: list[str]):
-            return to_prices(Upstox().history(keys, today - timedelta(days=400), today - timedelta(days=1)), keys)
-        out = daily(journal, fetch, clock)
+        out = daily(journal, Live(today), clock)
     elif args.command == "resolve":
-        resolve(journal, args.event, args.factor, args.ex_date, args.source, now)
+        resolve(journal, args.event, args.factor, args.ex_date, args.source, now, args.dividends)
+        out = "recorded"
+    elif args.command == "amend":
+        amend(journal, args.reason, now, commit)
         out = "recorded"
     else:
         out = report(journal, now)

@@ -14,13 +14,16 @@ import numpy as np
 import pandas as pd
 
 from research import results_drift as app
-from src.experiment import results_drift as drift
+from src.experiment import corporate_actions, fingerprint, results_drift as drift
+from src.experiment.corporate_actions import Action, parse_upstox
 from src.experiment.journal import Journal, JournalError
+from src.experiment.nse_calendar import CALENDAR, CalendarError, NseCalendar
 from src.experiment.results_drift import DESIGN, Prices
-from src.experiment.upstox_prices import TOKEN, PriceError, Upstox, parse_instruments
+from src.experiment.upstox_prices import TOKEN, PriceError, Upstox, parse_instruments, parse_minutes
 from src.risk.india_charges import IST
 
 SEASON = "2026-12-31"
+BARS = {"reaction": 0.04, "reaction_same_day": 0.04}
 
 
 def ist(text: str) -> datetime:
@@ -30,6 +33,35 @@ def ist(text: str) -> datetime:
 def flat_prices(sessions: pd.DatetimeIndex, names=("K1", "K2", "K3", "K4")) -> Prices:
     frame = pd.DataFrame(100.0, index=sessions, columns=list(names))
     return Prices(frame.copy(), frame.copy())
+
+
+class FakeSource:
+    def __init__(self, prices: Prices, actions=None, minutes=None):
+        self._prices, self._actions, self._minutes = prices, actions or {}, minutes or {}
+
+    def prices(self, keys):
+        return self._prices
+
+    def actions(self, key):
+        found = self._actions.get(key, [])
+        if isinstance(found, Exception):
+            raise found
+        return found
+
+    def minutes(self, key, day):
+        if (key, day) not in self._minutes:
+            raise PriceError("none")
+        return self._minutes[key, day]
+
+
+def minute_bars(day: str, changes: dict[str, float], start: float = 100.0) -> pd.DataFrame:
+    """One-minute bars that stay flat except at the given bar starts."""
+    times = pd.date_range(f"{day} 09:15", f"{day} 15:29", freq="1min", tz=IST)
+    close = pd.Series(np.nan, index=times)
+    close.iloc[0] = start
+    for clock, price in changes.items():
+        close[pd.Timestamp(f"{day} {clock}", tz=IST)] = price
+    return pd.DataFrame({"close": close.ffill()})
 
 
 class TempCase(unittest.TestCase):
@@ -87,7 +119,7 @@ class TimingTests(unittest.TestCase):
 
     def decide(self, published: str, now: str, prices: Prices | None = None) -> dict | None:
         event = {"symbol": "A", "period": SEASON, "published_at": ist(published).isoformat()}
-        return drift.decide("e", event, self.universe, prices or flat_prices(self.sessions), 0.04, ist(now))
+        return drift.decide(event, self.universe, prices or flat_prices(self.sessions), BARS, ist(now))
 
     def test_first_full_session_after_publication(self) -> None:
         for published, session in (("2027-01-12T08:00", "2027-01-12"), ("2027-01-12T09:15", "2027-01-13"),
@@ -111,7 +143,7 @@ class TimingTests(unittest.TestCase):
 
     def test_trade_runs_from_next_open_for_twenty_sessions(self) -> None:
         prices = flat_prices(self.sessions)
-        start = self.sessions.get_loc("2027-01-13") + 1
+        start = prices.open.index.get_loc("2027-01-13") + 1
         prices.open.iloc[start, 0], prices.open.iloc[start + 20, 0] = 100.0, 112.0
         decision = {"session": "2027-01-13"}
         self.assertAlmostEqual(drift.settle(decision, "K1", prices)["normal"]["gross"], 0.12)
@@ -120,7 +152,7 @@ class TimingTests(unittest.TestCase):
 
     def test_vanished_company_is_a_loss_not_a_gap(self) -> None:
         prices = flat_prices(self.sessions)
-        gone = self.sessions.get_loc("2027-01-13") + 5
+        gone = prices.open.index.get_loc("2027-01-13") + 5
         prices.open.iloc[gone:, 0] = prices.close.iloc[gone:, 0] = np.nan
         self.assertEqual(drift.settle({"session": "2027-01-13"}, "K1", prices)["normal"]["gross"], -0.3)
 
@@ -134,17 +166,258 @@ class TimingTests(unittest.TestCase):
         self.assertAlmostEqual(drift.round_trip_cost(0.0015, date(2027, 1, 14)), 0.005532, places=5)
 
 
-class UncertaintyTests(unittest.TestCase):
+def season_frame(seasons: int, strong: int = 50, others: int = 150, weeks: int = 5, effect=lambda s: 0.03, noise: float = 0.05) -> pd.DataFrame:
+    rng = np.random.default_rng(1)
+    rows = []
+    for season in range(seasons):
+        for i in range(strong + others):
+            gross = (effect(season) if i < strong else 0.0) + rng.normal(0, noise)
+            rows.append({"season": str(season), "week": f"{season}-{i % weeks}", "C": i < strong, "gross": gross, "price_only": gross,
+                         "delayed_gross": gross, "net": gross - 0.0055, "stressed_net": gross - 0.0085})
+    return pd.DataFrame(rows)
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_reviewers_example_is_not_a_pass(self) -> None:
+        """Four seasons submitted, but strong events (+7%) only in the first: 15 events in all."""
+        rows = []
+        for season in range(4):
+            for week in range(5):
+                for i in range(6):
+                    strong = season == 0 and i < 3
+                    gross = 0.07 if strong else 0.0
+                    rows.append({"season": str(season), "week": f"{season}-{week}", "C": strong, "gross": gross, "price_only": gross,
+                                 "delayed_gross": gross, "net": gross - 0.005, "stressed_net": gross - 0.009})
+        result = drift.verdict(pd.DataFrame(rows), 4)
+        self.assertEqual(result["decision"], "insufficient evidence")
+        self.assertIsNone(result["primary"])
+        self.assertEqual(sorted(result["problems"]), ["0", "1", "2", "3"])
+
+    def test_one_thin_season_blocks_any_verdict(self) -> None:
+        full = season_frame(4)
+        self.assertEqual(drift.verdict(full, 4)["decision"], "pass to extended paper trading")
+        last = full["season"] == "3"
+        cases = {
+            "39 strong": full.drop(index=full[last & full["C"]].index[:11]),
+            "99 others": full.drop(index=full[last & ~full["C"]].index[:51]),
+            "3 weeks": full.assign(week=full["week"].where(~last | ~full["C"], "3-" + (full.index % 3).astype(str))),
+            "missing season": full[~last],
+        }
+        for name, frame in cases.items():
+            for seasons in (2, 4, 8):
+                self.assertEqual(drift.verdict(frame, seasons)["decision"], "insufficient evidence", name)
+
+    def test_exact_minimum_is_accepted(self) -> None:
+        self.assertNotEqual(drift.verdict(season_frame(4, strong=40, others=100, weeks=4), 4)["decision"], "insufficient evidence")
+
+    def test_empty_evidence(self) -> None:
+        self.assertEqual(drift.verdict(pd.DataFrame(), 4)["decision"], "insufficient evidence")
+
     def test_range_covers_disagreement_between_seasons(self) -> None:
         # Two good and two bad seasons with almost no noise inside each: weeks alone would look certain.
-        rows = [{"season": str(s), "week": f"{s}-{i % 5}", "C": i < 20, "gross": (effect if i < 20 else 0) + i * 1e-5}
-                for s, effect in enumerate((0.08, 0.07, -0.01, -0.02)) for i in range(100)]
-        frame = pd.DataFrame(rows)
-        frame["net"] = frame["gross"]
-        result = drift.advantage(frame, frame["C"])
-        self.assertAlmostEqual(result["advantage"], 0.0295, places=3)
+        frame = season_frame(4, effect=lambda s: (0.08, 0.07, -0.01, -0.02)[s], noise=1e-4)
+        result = drift.advantage(frame, frame["C"], net="gross")
+        self.assertAlmostEqual(result["advantage"], 0.03, places=3)
         self.assertLess(result["low"], 0)
         self.assertGreater(result["high"], 0.1)
+
+    def test_cost_choices_differ_by_exactly_the_costs(self) -> None:
+        frame = season_frame(4)
+        main, other = drift.advantage(frame, frame["C"]), drift.sensitivities(frame)
+        self.assertAlmostEqual(other["same_costs_for_both_groups"]["advantage"], main["advantage"] + 0.0055)
+        self.assertAlmostEqual(other["no_costs_for_either_group"]["advantage"], main["advantage"] + 0.0055)
+
+
+class CalendarTests(unittest.TestCase):
+    def test_2027_matches_the_circular(self) -> None:
+        weekdays = [d.date() for d in pd.bdate_range("2027-01-01", "2027-12-31")]
+        closed = [d for d in weekdays if not CALENDAR.is_session(d)]
+        self.assertEqual([d.strftime("%d %b") for d in closed], [
+            "26 Jan", "10 Mar", "22 Mar", "26 Mar", "14 Apr", "15 Apr", "19 Apr", "17 May", "16 Jun", "29 Oct"])
+        self.assertFalse(CALENDAR.is_session(date(2027, 2, 6)))
+
+    def test_deadline_skips_holidays_and_weekends(self) -> None:
+        self.assertEqual(CALENDAR.session_after(date(2027, 1, 25)), date(2027, 1, 27))
+        self.assertEqual(CALENDAR.session_after(date(2027, 3, 25)), date(2027, 3, 29))
+        self.assertEqual(CALENDAR.session_after(date(2027, 4, 13)), date(2027, 4, 16))
+        event = {"symbol": "A", "period": SEASON, "published_at": ist("2027-01-22T20:00").isoformat()}
+        universe = {"companies": {"A": {"key": "K1", "covered": True}}}
+        prices = flat_prices(pd.bdate_range("2027-01-04", periods=60))
+        # Reaction on Monday 25 January; Tuesday is a holiday, so the trade opens on Wednesday.
+        for now, status in (("2027-01-26T12:00", "ok"), ("2027-01-27T09:14", "ok"), ("2027-01-27T09:15", "late")):
+            self.assertEqual(drift.decide(event, universe, prices, BARS, ist(now))["status"], status)
+        self.assertEqual(drift.reaction_day(ist("2027-01-25T20:00")), date(2027, 1, 27))
+
+    def test_unknown_year_and_weekend_session(self) -> None:
+        with self.assertRaises(CalendarError):
+            CALENDAR.session_after(date(2027, 12, 31))
+        special = NseCalendar({"2027": {"closed": [], "weekend_sessions": ["2027-02-06"]}})
+        self.assertEqual(special.session_after(date(2027, 2, 5)), date(2027, 2, 6))
+
+    def test_missing_or_unexpected_price_day_is_an_error(self) -> None:
+        days = pd.bdate_range("2027-01-04", "2027-02-26")
+        flat_prices(days).check_calendar()
+        with self.assertRaises(CalendarError):
+            flat_prices(days.drop(pd.Timestamp("2027-02-10"))).check_calendar()
+        self.assertNotIn(pd.Timestamp("2027-01-26"), flat_prices(days).close.index)
+
+
+class CorporateActionTests(unittest.TestCase):
+    sessions = pd.bdate_range("2027-01-04", periods=60)
+    ex = date(2027, 1, 25)
+
+    def settle(self, after: float, actions: list[Action], before: float = 100.0) -> dict:
+        prices = flat_prices(self.sessions)
+        prices.open.loc[:, "K1"] = prices.close.loc[:, "K1"] = before
+        prices.open.loc["2027-01-25":, "K1"] = prices.close.loc["2027-01-25":, "K1"] = after
+        return drift.settle({"session": "2027-01-13"}, "K1", prices, actions)["normal"]
+
+    def test_bonus_is_neutral_whether_prices_are_raw_or_adjusted(self) -> None:
+        for factor in (2.0, 1.5, 1.1):  # 1.1 moves the price only 9%, too little for a gap check alone
+            bonus = [Action(self.ex, "shares", factor)]
+            for after in (100.0 / factor, 100.0):
+                leg = self.settle(after, bonus)
+                self.assertEqual(leg["status"], "ok")
+                self.assertAlmostEqual(leg["gross"], 0.0)
+
+    def test_unclear_cases_wait_for_a_person(self) -> None:
+        self.assertEqual(self.settle(70.0, [Action(self.ex, "shares", 2.0)])["status"], "review")
+        self.assertEqual(self.settle(95.0, [Action(self.ex, "other", 0.0, "Rights 1:5")])["status"], "review")
+        self.assertEqual(self.settle(80.0, [])["status"], "review")
+        both = [Action(self.ex, "shares", 2.0), Action(self.ex, "dividend", 5.0)]
+        self.assertEqual(self.settle(50.0, both)["status"], "review")
+
+    def test_dividend_is_part_of_the_return(self) -> None:
+        leg = self.settle(97.0, [Action(self.ex, "dividend", 3.0)])
+        self.assertAlmostEqual(leg["gross"], 0.0)
+        self.assertAlmostEqual(leg["price_only"], -0.03)
+        self.assertEqual(self.settle(75.0, [Action(self.ex, "dividend", 25.0)])["status"], "ok")  # large special dividend
+
+    def test_only_holders_before_the_ex_date_are_paid(self) -> None:
+        for day, paid in (("2027-01-14", 0.0), ("2027-01-15", 3.0), ("2027-02-12", 3.0), ("2027-02-15", 0.0)):
+            leg = self.settle(100.0, [Action(date.fromisoformat(day), "dividend", 3.0)])
+            self.assertEqual((leg["entry_session"], leg["exit_session"]), ("2027-01-14", "2027-02-12"))
+            self.assertEqual(leg["dividends"], paid, day)
+
+    def test_reaction_on_an_ex_date_is_corrected(self) -> None:
+        prices = flat_prices(self.sessions)
+        prices.close.loc["2027-01-13":, "K1"] = 52.5  # +5% after a 1:1 bonus
+        event = {"symbol": "A", "period": SEASON, "published_at": ist("2027-01-12T20:00").isoformat()}
+        universe = {"companies": {"A": {"key": "K1", "covered": True}}}
+        now = ist("2027-01-13T19:00")
+        good = drift.decide(event, universe, prices, BARS, now, [Action(date(2027, 1, 13), "shares", 2.0)])
+        self.assertAlmostEqual(good["reaction"], 0.05)  # the raw -47.5% doesn't shift the average either
+        odd = drift.decide(event, universe, prices, BARS, now, [Action(date(2027, 1, 13), "other", 0.0)])
+        self.assertEqual(odd["status"], "unclear_action")
+
+    def test_momentum_ignores_a_split(self) -> None:
+        sessions = pd.bdate_range("2026-01-01", periods=280)
+        prices = flat_prices(sessions)
+        prices.close.iloc[100:, 0] = 60.0
+        position = len(prices.close) - 1
+        split = [Action(prices.close.index[100].date(), "shares", 2.0)]
+        self.assertAlmostEqual(drift.own_momentum(prices, "K1", position, []), -0.4)
+        self.assertAlmostEqual(drift.own_momentum(prices, "K1", position, split), 0.2)
+
+    def test_documented_answer_is_read(self) -> None:
+        dividend = {"name": "Dividend", "expiry_date": "14 Aug 2025", "amount": 5.5, "ratio": None, "event_details": [
+            {"name": "Announcement date", "value": "25 Apr 2025"}, {"name": "Ex dividend date", "value": "14 Aug 2025"}]}
+        rows = [dividend, dividend, {"name": "Bonus", "expiry_date": "01 Sep 2025", "ratio": "1:2"},
+                {"name": "Split", "expiry_date": "02 Sep 2025", "ratio": "1:5"}, {"name": "Rights", "expiry_date": "03 Sep 2025", "ratio": "1:5"},
+                {"name": "Bonus", "expiry_date": "04 Sep 2025", "ratio": None}]
+        found = [(a.ex_date.day, a.kind, a.value) for a in parse_upstox({"status": "success", "data": rows})]
+        self.assertEqual(found, [(14, "dividend", 5.5), (1, "shares", 1.5), (2, "shares", 5.0), (3, "other", 0.0), (4, "other", 0.0)])
+
+
+class SameDayTests(unittest.TestCase):
+    sessions = pd.bdate_range("2027-01-04", periods=20)
+    universe = {"companies": {"A": {"key": "K1", "covered": True}}}
+
+    def decide(self, published: str, own=None, index=None, source: str = "exchange") -> dict:
+        event = {"symbol": "A", "period": SEASON, "published_at": ist(published).isoformat(), "time_source": source}
+        prices = flat_prices(self.sessions)
+        prices.close.loc["2027-01-13", "K1"] = 102.0
+        return drift.decide(event, self.universe, prices, BARS, ist("2027-01-13T19:00"), [], own, index)
+
+    def test_only_the_move_after_the_announcement_counts(self) -> None:
+        # +10% in the bar before the announcement, +5% afterwards.
+        own = minute_bars("2027-01-12", {"12:59": 110.0, "13:02": 115.5})
+        flat = minute_bars("2027-01-12", {})
+        out = self.decide("2027-01-12T13:00:20", own, flat)
+        self.assertEqual(out["same_day_status"], "ok")
+        self.assertAlmostEqual(out["reaction_same_day"], 1.05 * 1.02 - 1.005)
+        self.assertTrue(out["strong_same_day"])
+        self.assertFalse(out["strong"])  # the primary rule is untouched
+        rising = minute_bars("2027-01-12", {"14:00": 105.0})
+        self.assertAlmostEqual(self.decide("2027-01-12T13:00:20", own, rising)["reaction_same_day"], 1.05 * 1.02 - 1.05 * 1.005)
+
+    def test_bar_still_running_at_the_announcement_is_not_the_base(self) -> None:
+        own = minute_bars("2027-01-12", {"13:00": 110.0})  # may hold trades from both sides of 13:00:30
+        self.assertEqual(drift.same_day_move({"published_at": "2027-01-12T13:00:30+05:30", "time_source": "exchange"}, own)[1], 0.10000000000000009)
+
+    def test_after_hours_equals_the_primary(self) -> None:
+        for source in ("exchange", "news"):
+            out = self.decide("2027-01-12T18:00:00", source=source)
+            self.assertEqual(out["same_day_status"], "outside_hours")
+            self.assertAlmostEqual(out["reaction_same_day"], out["reaction"])
+
+    def test_doubtful_data_is_left_out_not_guessed(self) -> None:
+        bars = minute_bars("2027-01-12", {})
+        quiet = bars[(bars.index.hour < 11) | (bars.index.hour > 13)]
+        for args, status in (((bars, bars, "news"), "unreliable_time"), ((None, bars), "no_minutes"), ((bars, None), "no_index_minutes"),
+                             ((quiet, bars), "no_clean_base")):
+            out = self.decide("2027-01-12T13:00:00", *args)
+            self.assertEqual((out["same_day_status"], out["strong_same_day"], out["status"]), (status, None, "ok"))
+        self.assertEqual(self.decide("2027-01-12T09:15:30", bars, bars)["same_day_status"], "no_clean_base")
+
+
+class RegistrationTests(TempCase):
+    now = ist("2027-01-04T08:00")
+
+    def test_published_power_figures_belong_to_this_code(self) -> None:
+        saved = json.loads((fingerprint.ROOT / "research_log/results_drift_power.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["design"], json.loads(json.dumps(DESIGN)))
+        self.assertEqual(saved["code"], fingerprint.code_fingerprint())  # if this fails, rerun results_drift_power.py
+
+    def test_changed_calculation_is_caught_and_can_only_be_amended_openly(self) -> None:
+        app.register(self.journal, self.now, "abc")
+        changed = {**fingerprint.code_fingerprint(), "src/experiment/results_drift.py": "different"}
+        with patch.object(app, "code_fingerprint", return_value=changed):
+            with self.assertRaisesRegex(JournalError, "src/experiment/results_drift.py"):
+                app.report(self.journal, self.now)
+            self.assertRaises(ValueError, app.amend, self.journal, "fix", self.now, "def")
+            app.amend(self.journal, "Corrected the delayed trade", self.now, "def")
+            self.assertEqual(app.report(self.journal, self.now)["amendments"], ["Corrected the delayed trade"])
+        self.assertRaises(JournalError, app.report, self.journal, self.now)  # the old code is no longer accepted
+        with patch.dict(DESIGN, {"minimum_strong": 1}):
+            self.assertRaises(JournalError, app.amend, self.journal, "Lower the bar a little", self.now, "def")
+
+    def test_tax_rates_can_be_added_but_not_edited(self) -> None:
+        app.register(self.journal, self.now, "abc")
+        rows = fingerprint.rate_rows()
+        with patch.object(app, "rate_rows", return_value=rows + [["2027-04-01", {"stt": 0.002}]]):
+            app.registration(self.journal)
+        with patch.object(app, "rate_rows", return_value=[["2027-01-01", {"stt": 0.0}]]), self.assertRaises(JournalError):
+            app.registration(self.journal)
+
+    def test_fingerprint_sees_every_calculation_file_but_not_rates_or_line_endings(self) -> None:
+        for name in fingerprint.FILES:
+            target = self.folder / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((fingerprint.ROOT / name).read_bytes().replace(b"\r\n", b"\n"))
+        base = fingerprint.code_fingerprint(self.folder)
+        self.assertEqual(base, fingerprint.code_fingerprint())
+        for name in fingerprint.FILES:
+            target = self.folder / name
+            original = target.read_bytes()
+            target.write_bytes(original.replace(b"\n", b"\r\n"))
+            self.assertEqual(fingerprint.code_fingerprint(self.folder), base)
+            target.write_bytes(original + b"\nX = 1\n")
+            self.assertNotEqual(fingerprint.code_fingerprint(self.folder)[name], base[name])
+            target.write_bytes(original)
+        rates = self.folder / "src/risk/india_charges.py"
+        rates.write_bytes(rates.read_bytes().replace(b"stt=0.001,", b"stt=0.002,"))
+        self.assertEqual(fingerprint.code_fingerprint(self.folder), base)
 
 
 class InputTests(TempCase):
@@ -190,11 +463,30 @@ class InputTests(TempCase):
     def test_slow_download_past_the_open_is_late(self) -> None:
         app.add_events(self.journal, [self.row], self.now)
         prices = flat_prices(pd.bdate_range("2027-01-04", "2027-01-13"))
-        times = iter([ist("2027-01-14T09:16")] * 3)
-        self.assertEqual(app.daily(self.journal, lambda keys: prices, lambda: next(times))["late"], 1)
+        times = iter([ist("2027-01-14T09:10")] * 3 + [ist("2027-01-14T09:16")])
+        self.assertEqual(app.daily(self.journal, FakeSource(prices), lambda: next(times))["late"], 1)
+
+    def test_missing_actions_wait_and_then_count_as_late(self) -> None:
+        app.add_events(self.journal, [self.row], self.now)
+        source = FakeSource(flat_prices(pd.bdate_range("2027-01-04", "2027-01-13")), actions={"K1": PriceError("down")})
+        early, late = ist("2027-01-14T08:00"), ist("2027-01-14T10:00")
+        self.assertEqual(app.daily(self.journal, source, lambda: early)["no_actions"], 1)
+        self.assertEqual(self.journal.read("decision"), {})
+        self.assertEqual(app.daily(self.journal, source, lambda: late)["late"], 1)
+
+    def test_same_day_minutes_reach_the_decision(self) -> None:
+        row = {**self.row, "published_at": "2027-01-12T13:00:00+05:30", "time_source": "Exchange"}
+        app.add_events(self.journal, [row], self.now)
+        day = date(2027, 1, 12)
+        source = FakeSource(flat_prices(pd.bdate_range("2027-01-04", "2027-01-13")), minutes={
+            ("K1", day): minute_bars("2027-01-12", {"13:05": 106.0}), (app.MARKET_INDEX, day): minute_bars("2027-01-12", {})})
+        app.daily(self.journal, source, lambda: ist("2027-01-14T08:00"))
+        decision = self.journal.read("decision")[f"{SEASON}|A"]
+        self.assertAlmostEqual(decision["reaction_same_day"], 0.06)
+        self.assertEqual((decision["strong"], decision["strong_same_day"]), (False, True))
 
     def test_split_correction_changes_only_the_split(self) -> None:
-        leg = {"status": "review", "entry": 100.0, "exit": 55.0, "gross": -0.45, "entry_session": "2027-01-14", "exit_session": "2027-02-11"}
+        leg = {"status": "review", "entry": 100.0, "exit": 55.0, "gross": -0.45, "dividends": 0.0, "entry_session": "2027-01-14", "exit_session": "2027-02-11"}
         self.journal.add("outcome", "e", {"normal": leg, "delayed": {**leg, "entry_session": "2027-01-15", "entry": 50.0}}, self.now)
         app.resolve(self.journal, "e", 2.0, "2027-01-15", "exchange notice", self.now)
         fixed = app.resolved_outcomes(self.journal)["e"]
@@ -252,11 +544,16 @@ class FullSeasonTests(TempCase):
         self.addCleanup(fast.stop)
 
     def run_seasons(self, drift_per_session: float) -> dict:
-        small = patch.dict(DESIGN, {"universe_size": 60, "covered_companies": 10, "resamples": 1000})
+        small = patch.dict(DESIGN, {"universe_size": 60, "covered_companies": 10, "resamples": 1000, "minimum_strong": 5,
+                                     "minimum_others": 20, "minimum_strong_weeks": 3})
         small.start()
         self.addCleanup(small.stop)
         rng = np.random.default_rng(3)
+        later = patch.dict(CALENDAR.years, {"2028": {"source": "test", "closed": [], "weekend_sessions": []}})
+        later.start()
+        self.addCleanup(later.stop)
         sessions = pd.bdate_range("2025-10-01", "2028-02-01")
+        sessions = sessions[[not CALENDAR.covers(d.date()) or CALENDAR.is_session(d.date()) for d in sessions]]
         names = [f"S{i}" for i in range(60)]
         moves = rng.normal(0, 0.012, (len(sessions), 60)) + rng.normal(0, 0.008, (len(sessions), 1))
         periods = ["2026-12-31", "2027-03-31", "2027-06-30", "2027-09-30"]
@@ -277,23 +574,31 @@ class FullSeasonTests(TempCase):
         prices = (close.shift(1).fillna(100.0), close)  # opens at the previous close
 
         app.register(self.journal, ist("2027-01-04T07:00"), "abc")
-        for day in pd.bdate_range("2027-01-04", "2028-01-31"):
+        for day in sessions[(sessions >= "2027-01-04") & (sessions <= "2028-01-31")]:
             morning = datetime.combine(day.date(), time(8), IST)
             known = [frame.loc[:day - timedelta(days=1)] for frame in prices]
             for period in periods:
                 if 1 <= (day.date() - date.fromisoformat(period)).days <= 8 and period not in self.journal.read("universe"):
                     history = {n: pd.DataFrame({"open": known[0][n], "close": known[1][n], "volume": 1e5}) for n in names}
                     app.add_universe(self.journal, period, {n: n for n in names}, history, morning)
-            app.daily(self.journal, lambda keys: Prices(*known), lambda: morning)
+            if any(app.waiting(self.journal)):
+                app.daily(self.journal, FakeSource(Prices(*known)), lambda: morning)
             if day.date() in evenings:
                 refused = app.add_events(self.journal, evenings[day.date()], datetime.combine(day.date(), time(21), IST))
                 self.assertEqual(refused, {})
         self.journal.verify()
         return app.report(self.journal, ist("2028-01-31T09:00"))
 
+    def test_thin_season_is_not_counted(self) -> None:
+        self.run_seasons(0.004)
+        with patch.object(drift, "evidence_problems", side_effect=lambda f, n: {"x": ["thin"]} if set(f["season"]) == {"2027-03-31"} else {}):
+            out = app.report(self.journal, ist("2028-01-31T09:00"))
+        self.assertEqual((out["finished"], out["counted"]), (4, 3))
+        self.assertEqual(list(out["result"]), ["seasons_used", "decision"])  # still only the hidden two-season check
+
     def test_planted_drift_passes(self) -> None:
         out = self.run_seasons(0.004)
-        self.assertEqual(out["complete"], 4)
+        self.assertEqual((out["finished"], out["counted"]), (4, 4))
         self.assertEqual(sum(s["events"] for s in out["seasons"].values()), 240)
         self.assertEqual(out["result"]["decision"], "pass to extended paper trading")
         self.assertGreater(out["result"]["primary"]["advantage"], 0.03)
