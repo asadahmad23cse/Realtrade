@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from src.dashboard.terminal import quant
 from src.dashboard.terminal.nse import NoData
 from src.dashboard.terminal.service import Terminal
+from src.experiment.journal import JournalError
 
 logger = logging.getLogger(__name__)
 PAGE = Path(__file__).parents[1] / "static/terminal/index.html"
@@ -53,6 +54,13 @@ def _answer(make, *args):
         raise HTTPException(404, str(error)) from None
     except ValueError as error:
         raise HTTPException(422, str(error)) from None
+    except JournalError as error:
+        raise HTTPException(503, str(error)) from None
+
+
+@router.get("/api/terminal/health")
+def health():
+    return terminal.health()
 
 
 @router.get("/api/terminal/status")

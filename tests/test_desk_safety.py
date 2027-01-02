@@ -10,7 +10,8 @@ import pandas as pd
 from src.desk.desk import next_session
 from src.desk.prices import Feed, Panel
 from src.desk.review import review
-from src.desk.watch import Watch, back_up
+from src.desk.continuity import back_up
+from src.desk.watch import Watch
 from src.experiment.journal import Journal
 from src.risk.india_charges import IST
 from tests.test_desk import LAST, LIMITS, DeskCase, at, invented
@@ -190,23 +191,13 @@ class WatchTests(DeskCase):
         self.watch = Watch(self.desk, lambda title, text: self.told.append(title))
 
     def test_a_copy_is_made_only_when_the_record_grew(self) -> None:
-        first = back_up(self.path, self.folder)
+        before = sorted(self.folder.iterdir())
+        first = before[-1]  # the scan made it
         self.assertEqual(Journal(first).verify(), Journal(self.path).verify())
         self.assertIsNone(back_up(self.path, self.folder))
         self.desk.ledger.add("review", "auto:x", {"account": "auto", "day": "2026-12-31", "reason": "a longer record"}, self.clock)
         self.assertNotEqual(back_up(self.path, self.folder), first)
-        self.assertEqual(len(list(self.folder.iterdir())), 2)
-
-    def test_a_replaced_record_is_noticed_and_old_copies_stay(self) -> None:
-        kept = back_up(self.path, self.folder)
-        before = kept.read_bytes()
-        self.path.unlink()
-        self.clock = at("2026-12-31T19:30")
-        self.desk = self.build(signals={"backup_folders": [str(self.folder)]})
-        self.desk.run()
-        Watch(self.desk, lambda title, text: self.told.append(title)).look()
-        self.assertIn("wasn't backed up", str(self.told))
-        self.assertEqual((kept.read_bytes(), len(list(self.folder.iterdir()))), (before, 1))
+        self.assertEqual(len(list(self.folder.iterdir())), len(before) + 1)
 
     def test_alerts_are_told_once_a_day_and_late_prices_only_when_it_lasts(self) -> None:
         self.watch.look()

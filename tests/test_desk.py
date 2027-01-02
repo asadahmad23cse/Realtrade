@@ -18,6 +18,7 @@ from src.desk.desk import MANUAL, Desk, Refused, next_session
 from src.desk.history import History
 from src.desk.ledger import Ledger
 from src.desk.prices import Official, Panel, wide
+from src.desk.recover import Recovery
 from src.experiment.journal import JournalError
 from src.risk.india_charges import IST
 
@@ -77,6 +78,7 @@ class DeskCase(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.path, self.clock = Path(temp.name) / "signals.db", at("2026-12-31T18:30")
+        Recovery(Ledger(self.path), [self.path.parent / "copies"], self.clock).begin("An invented record for this test")
         self.desk = self.build()
 
     def build(self, prices=None, **config) -> Desk:

@@ -5,6 +5,7 @@ __pycache__/
 **/__pycache__/
 data/*.db
 data/*.log
+data/tradevex_process.*
 
 # Downloaded market history and experiment outputs (rebuildable, never commit)
 data/research/

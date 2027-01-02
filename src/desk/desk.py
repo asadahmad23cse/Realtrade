@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import logging
 import math
+import sqlite3
 import threading
 from collections import Counter
 from datetime import date, datetime, time, timedelta
+from functools import wraps
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -25,10 +28,12 @@ from src.dashboard.terminal import clock
 from src.dashboard.terminal.nse import NoData
 from src.experiment.journal import JournalError
 from src.risk.india_charges import IST, delivery_charges
-from src.risk.kelly import PortfolioRiskGuard
+from src.risk.kelly import PortfolioRiskGuard, measured, reached
 from src.desk import claude, measure, rules, simulate
+from src.desk.alone import awake, claim, release
+from src.desk.continuity import HELP, Continuity, back_up, finish_crash
 from src.desk.history import History
-from src.desk.ledger import Ledger
+from src.desk.ledger import Ledger, folders
 from src.desk.prices import MOST_DIFFERENT, Feed, Panel, first_open
 from src.desk.watch import Watch
 
@@ -44,6 +49,21 @@ AUTO, MANUAL = "auto", "manual"
 
 class Refused(ValueError):
     """Something a person asked for can't be done. The text explains why."""
+
+
+def writes(action):
+    """For what a person asks: one at a time, only on a complete record, and copied at once."""
+    @wraps(action)
+    def work(self, *args, **options):
+        with self._person:
+            try:
+                self.secure()
+                answer = action(self, *args, **options)
+            except JournalError as error:
+                raise Refused(str(error)) from None
+            self.copy()
+            return answer
+    return work
 
 
 def opening(day: date) -> datetime:
@@ -69,7 +89,7 @@ def plain(reason: str) -> str:
     """The risk engine's reason in everyday words."""
     for start, text in (("Max open positions", "All position places are taken"), ("Class exposure", "Would pass the limit for all Indian shares together"),
                         ("Correlation", "Moves too closely with a share already held"), ("Asset already", "This share is already held"),
-                        ("Daily drawdown", "The day's loss limit was reached"), ("Total drawdown", "The total-loss stop is on until you review it"), ("Portfolio VaR", "Would make a likely bad day too large"), ("Portfolio CVaR", "Would make the worst days too large")):
+                        ("Daily drawdown", "The day's loss limit was reached"), ("Risk unknown", "The risk can't be measured, so nothing is bought"), ("Total drawdown", "The total-loss stop is on until you review it"), ("Portfolio VaR", "Would make a likely bad day too large"), ("Portfolio CVaR", "Would make the worst days too large")):
         if reason.startswith(start):
             return text
     return reason
@@ -82,9 +102,42 @@ class Desk:
         self.feed, self.ledger, self.config = feed, ledger or Ledger(), config or {}
         self.now = now or (lambda: datetime.now(IST))
         self.names = names or (lambda: {})
-        self._busy = threading.Lock()
+        self._busy, self._person = threading.Lock(), threading.RLock()
+        self._continuity: Continuity | None = None
         self._past: tuple | None = None
         self.state: dict = {"running": False, "last_try": None, "problem": None}
+
+    # ---- the record ----------------------------------------------------------------------------------------
+
+    def continuity(self) -> Continuity:
+        places = [Path(f).expanduser() for f in folders(self.config, self.ledger.path)]
+        if self._continuity is None or self._continuity.folders != places or self._continuity.path != self.ledger.path:
+            self._continuity = Continuity(self.ledger.path, places)
+        return self._continuity
+
+    def secure(self) -> None:
+        """Before anything is written: this process alone, and a record that holds all its copies hold. Otherwise trading stops."""
+        if not claim(self.ledger.name):
+            self.state["blocked"] = "Another TradeVex is already writing this paper record"
+            raise JournalError(self.state["blocked"])
+        finish_crash(self.ledger.path)
+        report = self.continuity().check()
+        self.state |= {"blocked": report.problem, "backup_notes": report.warnings}
+        if report.problem:
+            release(self.ledger.name)  # so that a person can recover it while the app is open
+            raise JournalError(f"{report.problem}. {HELP}")
+        if self.ledger._last and self.ledger._last[1] not in report.live.hashes:  # recovered since
+            self.ledger.forget()
+
+    def copy(self) -> None:
+        """Keep a checked copy as soon as the record has grown. A failure is an alert, not the end of the scan."""
+        problems = []
+        for folder in self.continuity().folders:
+            try:
+                back_up(self.ledger.path, folder)
+            except (OSError, sqlite3.Error, JournalError) as error:
+                problems.append(f"{folder}: {error}")
+        self.state["backup_problem"] = "; ".join(problems) or None
 
     # ---- set up --------------------------------------------------------------------------------------------
 
@@ -116,8 +169,12 @@ class Desk:
         now = self.now().astimezone(IST)
         self.state |= {"running": True, "last_try": now.isoformat(timespec="seconds")}
         try:
-            message = self._run(now, again)
-            self._confirm(now)
+            self.secure()
+            try:
+                message = self._run(now, again)
+                self._confirm(now)
+            finally:
+                self.copy()
             self.state["problem"] = None if message.startswith(("Scanned", "Up to date")) else message
         except (NoData, JournalError) as error:
             message = self.state["problem"] = str(error)
@@ -256,6 +313,9 @@ class Desk:
         """What a person should know about now. The page and the Windows notifications both use this."""
         record, found = self.integrity(), []
         add = lambda level, text, detail: found.append({"level": level, "text": text, "detail": detail, "page": "signals"})  # noqa: E731
+        if self.state.get("blocked"):
+            add("critical", "Paper trading is stopped", f"{self.state['blocked']}. Nothing is bought or recorded. {HELP}")
+            return found
         if record["state"] == "problem":
             add("critical", "The signal record was changed", record["text"])
             return found
@@ -263,13 +323,18 @@ class Desk:
             add("warning", self.LATE, self.state["problem"])
         if self.state.get("backup_problem"):
             add("critical", "The signal record wasn't backed up", self.state["backup_problem"])
+        elif notes := self.state.get("backup_notes"):
+            add("warning", "A backup needs attention", "; ".join(notes))
         panel = self.feed.loaded
         if missing := self.unpriced(panel):
             add("critical", "No price for a paper trade", "; ".join(f"{m['symbol']}: " + (f"last price {m['since']}, its stop isn't watched" if m["bought"] else "its purchase waits for a price") for m in missing))
         if panel is not None and "start" in self.ledger.read()["account"]:
             most = PortfolioRiskGuard(self.limits).max_total_dd_pct
+            if not measured(most):
+                add("critical", "The total-loss limit can't be read", "Nothing is bought until risk.max_total_drawdown_pct in config.yaml is a number.")
+                return found
             for origin, name in ((AUTO, "automatic"), (MANUAL, "manual")):
-                if (deep := self.drop(origin, self.curve(origin, panel))) >= most:
+                if reached(deep := self.drop(origin, self.curve(origin, panel)), most):
                     add("critical", f"Total-loss stop: {name} paper account", f"It fell {deep:.1f}% from its peak, and the limit is {most:g}%. No new purchases until you review it (docs/signals.md).")
         return found
 
@@ -492,6 +557,7 @@ class Desk:
         known = set(self.feed.table()["symbol"])
         return self.feed.load(due_session(self.now().astimezone(IST)), {s for s in held if s in known})
 
+    @writes
     def preview(self, symbol: str, stop: float | None, target: float | None, hold: int | None, risk: float) -> dict:
         now = self.now().astimezone(IST)
         if symbol not in set(self.feed.table()["symbol"]):
@@ -519,6 +585,7 @@ class Desk:
                 "reward_risk": (target - close) / (close - stop) if stop and target else None, "allowed": allowed, "reason": reason,
                 "enter_on": first_open(now).isoformat(), "close_estimated": closes.index[-1] in panel.estimated, "equity": account["equity"]}
 
+    @writes
     def open_trade(self, symbol: str, stop: float | None, target: float | None, hold: int | None, risk: float, note: str = "") -> dict:
         """Record a person's paper trade. It is bought at the next open and can't be dated back. Refused ones are recorded too."""
         found, now = self.preview(symbol, stop, target, hold, risk), self.now().astimezone(IST)
@@ -529,6 +596,7 @@ class Desk:
         self.ledger.add("signal", key, row, now)
         return {"id": key, "accepted": found["allowed"], "reason": found["reason"]}
 
+    @writes
     def close_trade(self, key: str) -> dict:
         book, now = self.ledger.read(), self.now().astimezone(IST)
         signal = book["signal"].get(key)
@@ -565,6 +633,7 @@ class Desk:
             raise Refused("No signal is waiting for an assessment. They must be written before the market opens.")
         return claude.question(found, self.names())
 
+    @writes
     def save_answer(self, kind: str, text: str, way: str = "pasted", model: str | None = None) -> dict:
         """Check and lock an answer. Which model wrote a pasted one can't be known, so it isn't claimed."""
         now = self.now().astimezone(IST)
@@ -734,7 +803,10 @@ class Desk:
     def exposure(self, origin: str) -> dict | None:
         """Holdings of one paper account as the risk engine sees them, without asking for new prices."""
         panel = self.feed.loaded
-        if panel is None or "start" not in self.ledger.read()["account"]:
+        try:
+            if panel is None or "start" not in self.ledger.read()["account"]:
+                return None
+        except JournalError:
             return None
         account = self.account(origin, panel)
         account["var"], account["tail"] = self._tail(account["positions"], panel)
@@ -772,8 +844,10 @@ class Desk:
         watch = Watch(self)
 
         def work() -> None:
-            while True:
+            while True:  # the beat shows the supervisor that this job isn't stuck
+                self.state["beat"] = awake()
                 result = self.run()
+                self.state["beat"] = awake()
                 try:
                     watch.look()
                 except Exception:  # the watch must never end the daily scans

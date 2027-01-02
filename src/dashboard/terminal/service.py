@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +17,7 @@ from src.dashboard.terminal import clock, quant
 from src.dashboard.terminal.nse import NoData, Nse
 from src.dashboard.terminal.yahoo import INDICES, SECTORS, Yahoo, newest
 from src.desk import measure
+from src.desk.alone import awake
 from src.desk.desk import AUTO, Desk
 from src.desk.ledger import PATH as LEDGER, Ledger
 from src.desk.prices import Feed
@@ -25,7 +27,7 @@ from src.experiment.results_drift import DESIGN
 from src.research import experiment_log, verdicts
 from src.research.verdicts import MARKET_TEST
 from src.risk.india_charges import IST, delivery_charges
-from src.risk.kelly import PortfolioRiskGuard
+from src.risk.kelly import PortfolioRiskGuard, measured, reached
 
 NO_TRADES = "No paper trades yet"
 REPLAY = Path("research_log/signal_replay.json")  # written by research/signal_replay.py
@@ -81,6 +83,11 @@ class Terminal:
         sources = self.sources()
         return {"now": now.isoformat(), "market": clock.market(now), "mode": "paper", "live_trading": LIVE_TRADING_ENABLED,
                 "sources": sources, "alerts": self.alerts(sources), "next_action": self.routine()["next"], "events": self.desk.events()}
+
+    def health(self) -> dict:
+        """For the supervisor: is this TradeVex, which process, and is its daily job still moving?"""
+        beat = self.desk.state.get("beat")
+        return {"app": "tradevex", "pid": os.getpid(), "desk_beat_age": None if beat is None else round(awake() - beat, 1)}
 
     def sources(self) -> list[dict]:
         now, yahoo = self.now(), self.yahoo
@@ -354,12 +361,12 @@ class Terminal:
         largest = max((p["position_size_pct"] for p in positions), default=0.0)
         daily = -(account.get("daily_pnl_pct") or 0.0)
 
-        loading = self.desk.loading()
+        loading, most = self.desk.loading(), PortfolioRiskGuard(limits).max_total_dd_pct
 
         def row(name, current, limit, unit, meaning):
             current = None if loading else current
             used = current / limit if limit and current is not None else None
-            state = "unknown" if used is None else "breached" if used >= 1 else "near" if used >= 0.8 else "ok"
+            state = "unknown" if used is None else "breached" if reached(used, 1) else "near" if reached(used, 0.8) else "ok"
             return {"name": name, "current": current, "limit": limit, "unit": unit, "used": used, "state": state, "meaning": meaning}
         return {
             "connected": account["connected"], "traded": account.get("traded", False), "loading": loading,
@@ -371,7 +378,8 @@ class Terminal:
                 row("Likely bad day (1 in 20)", desk["var"] if desk else None, limits.get("var_limit_pct"), "%", "The loss today's holdings would have passed on 1 day in 20 over the last year."),
                 row("Average of those bad days", desk["tail"] if desk else None, limits.get("cvar_limit_pct"), "%", "How deep the worst 5% of days went on average."),
             ],
-            "rules": [f"Total-loss stop: no new position once the account is {PortfolioRiskGuard(limits).max_total_dd_pct:g}% below its peak, until you review it. Deepest fall so far: " + (f"{desk['drop']:.1f}%." if desk else "not known yet."),
+            "rules": [(f"Total-loss stop: no new position once the account is {most:g}% below its peak, until you review it. " if measured(most) else "Total-loss stop: its limit can't be read, so nothing is bought. ") +
+                      "Deepest fall so far: " + (f"{desk['drop']:.1f}%." if desk else "not known yet."),
                       f"Shares that move together (correlation above {limits.get('correlation_threshold')}) can't both be held.",
                       "A second position in the same share is refused.", "These limits come from config.yaml. This page can't change them."],
             "stop": {"engaged": not LIVE_TRADING_ENABLED, "text": "Real orders are blocked in code" if not LIVE_TRADING_ENABLED else "Real orders are possible"},

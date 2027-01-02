@@ -1,34 +1,49 @@
 """
-Starts TradeVex without a window, for the Windows task "TradeVex paper". Paper only, like the app itself.
+Keeps TradeVex running without a window, for the Windows task "TradeVex paper". Paper only, like the app itself.
 
-Windows runs this at sign-in and every five minutes. It does nothing while the address is in use, so a crash is
-repaired within minutes and two copies never run. The log is data/tradevex.log; the one before it is kept too.
+Windows runs this at sign-in and every five minutes. The first one stays as the supervisor (src/utils/supervisor.py),
+later ones end at once. The app runs as a separate process, so a frozen app can be replaced.
+Logs: data/tradevex.log (the app) and data/supervisor.log. The ones before them are kept too.
 """
 
 from __future__ import annotations
 
+import logging
 import os
 import runpy
-import socket
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-LOG, BIGGEST = ROOT / "data/tradevex.log", 5_000_000
+BIGGEST = 5_000_000
 
 
-def running(port: int = 8000) -> bool:
-    with socket.socket() as test:
-        test.settimeout(2)
-        return test.connect_ex(("127.0.0.1", port)) == 0
+def log(name: str):
+    path = ROOT / "data" / f"{name}.log"
+    path.parent.mkdir(exist_ok=True)
+    if path.exists() and path.stat().st_size > BIGGEST:
+        path.replace(path.with_suffix(".old.log"))
+    return path.open("a", encoding="utf-8", buffering=1)
 
 
-if __name__ == "__main__" and not running():
+if __name__ == "__main__":
     os.chdir(ROOT)
     sys.path.insert(0, str(ROOT))
-    LOG.parent.mkdir(exist_ok=True)
-    if LOG.exists() and LOG.stat().st_size > BIGGEST:
-        LOG.replace(LOG.with_suffix(".old.log"))
-    sys.stdout = sys.stderr = LOG.open("a", encoding="utf-8", buffering=1)
-    sys.argv = ["main.py", "--mode", "dashboard"]
-    runpy.run_path(str(ROOT / "main.py"), run_name="__main__")
+    from src.utils.supervisor import Supervisor, record_start
+
+    note, config = ROOT / "data/tradevex_process.json", sys.argv[sys.argv.index("--config") + 1] if "--config" in sys.argv else "config.yaml"
+    if "--app" in sys.argv:
+        sys.stdout = sys.stderr = log("tradevex")
+        record_start(note)
+        sys.argv = ["main.py", "--mode", "dashboard", "--config", config]
+        runpy.run_path(str(ROOT / "main.py"), run_name="__main__")
+    else:
+        import yaml  # type: ignore[import]
+
+        from src.desk.alone import claim
+        from src.desk.watch import notify
+
+        port = int(yaml.safe_load(Path(config).read_text(encoding="utf-8"))["dashboard"]["port"])
+        if claim(f"supervisor:{port}"):  # before the log is opened, which only one may move
+            logging.basicConfig(stream=log("supervisor"), level=logging.INFO, format="%(asctime)s %(message)s")
+            Supervisor([sys.executable, str(Path(__file__).resolve()), "--app", "--config", config], port, note, ROOT, notify).run()

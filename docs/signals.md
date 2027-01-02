@@ -33,10 +33,32 @@ Use `manual` for your own account. The reason stays in the record, and losses ar
 
 ## Running unattended
 
-- **Start:** `powershell -ExecutionPolicy Bypass -File scripts\install_start.ps1` registers the Windows task "TradeVex paper". It starts the app at sign-in and restarts it within 5 minutes if it stopped. The log is `data/tradevex.log`. A frozen app that still holds its address isn't noticed.
-- **Alerts:** Windows notifications, each at most once a day. Late prices are told only after 2 hours. Nothing leaves this computer.
-- **Copies:** the record is copied to `signals.backup_folders` whenever it grew, and each copy is checked. Copies are never deleted. If the record lost rows that a copy has, you get an alert and no copy is made.
+- **Start:** `powershell -ExecutionPolicy Bypass -File scripts\install_start.ps1` registers the Windows task "TradeVex paper". At sign-in it starts a small supervisor, which starts the app. If the supervisor ends, Windows starts it again within 5 minutes.
+- **Frozen app:** every 30 seconds the supervisor asks the app for an answer. After 3 failures in a row, or if the daily job hasn't moved for 45 minutes, it stops the app and starts a new one. A slow start gets 10 minutes, and time asleep doesn't count. It only stops the process it started. Another program on the port, or a TradeVex you started yourself, is left alone and reported.
+- **No duplicates:** one supervisor per port, and only one TradeVex can write the record. A second copy can show pages but records nothing.
+- **Alerts:** Windows notifications. Late prices are told only after 2 hours. Nothing leaves this computer.
+- **Logs:** `data/tradevex.log` and `data/supervisor.log`.
 - The computer must be on, signed in and awake.
+
+## When the record is missing or wrong
+
+The record is copied to `signals.backup_folders` as soon as it grows. Each copy is checked, and none is overwritten or deleted. Before every scan and every own trade, the record must hold everything its copies hold. Trading stops, and nothing is written, if the record:
+
+- is missing, empty, unreadable or altered
+- is shorter than a copy, or a different record
+- has no checked copy at all to compare it with
+
+Look first, then choose. Each step needs the fingerprint that `status` shows and a written reason, which stays in the record:
+
+```powershell
+.venv\Scripts\python.exe -m src.desk.recover status
+```
+
+- `restore --copy NAME --confirm FINGERPRINT "what happened"` puts a copy back. The file it replaces is kept beside the copies.
+- `adopt --confirm FINGERPRINT "why"` goes on with the present record although copies are missing or differ.
+- `new "why"` begins an empty record, also on a new computer. It is refused while a checked copy exists.
+
+An open app goes on by itself within 15 minutes. If the record and every copy were replaced together by someone, this can't notice it. Keep one copy on another disk.
 
 ## What keeps it honest
 

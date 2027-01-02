@@ -14,6 +14,7 @@ Hard cap: min(position, 0.05)            (never > 5% per trade)
 """
 
 import logging
+import math
 
 import numpy as np
 import pandas as pd
@@ -121,6 +122,27 @@ class KellyCalculator:
         }
 
 
+NOISE = 1e-9  # percent. 110,000 to 99,000 is a loss of 10%, but a computer gets 9.999999999999998
+
+
+def reached(value: float, limit: float) -> bool:
+    """At the limit or beyond it, whatever the rounding of the last digits."""
+    return value >= limit - NOISE
+
+
+def beyond(value: float, limit: float) -> bool:
+    """Really more than the limit, not just by the rounding of the last digits."""
+    return value > limit + NOISE
+
+
+def measured(*values) -> bool:
+    """False if any figure is missing or not a number. Such a figure would pass every comparison."""
+    try:
+        return all(math.isfinite(v) for v in values)
+    except TypeError:
+        return False
+
+
 class PortfolioRiskGuard:
     """
     Portfolio-level risk controls.
@@ -159,23 +181,30 @@ class PortfolioRiskGuard:
         closing prices (at least 30 bars). Used for the correlation filter.
         If not provided, the correlation check is skipped.
         """
+        # 0. A figure that can't be compared must refuse, not pass
+        if not measured(self.max_daily_dd_pct, self.max_total_dd_pct, self.max_positions, self.max_indian_pct, self.max_us_pct, self.max_forex_pct,
+                        self.var_limit_pct, self.cvar_limit_pct, self.corr_threshold, self.bear_corr_threshold):
+            return False, "Risk unknown: a limit is missing or isn't a number"
+        if not measured(daily_pnl_pct, total_drawdown_pct, portfolio_var_pct, portfolio_cvar_pct, signal.position_size_pct, *(p.get("position_size_pct", 0) for p in open_positions)):
+            return False, "Risk unknown: a figure of the account is missing or isn't a number"
+
         # 1. Drawdown circuit breaker
-        if daily_pnl_pct <= -self.max_daily_dd_pct:
+        if reached(-daily_pnl_pct, self.max_daily_dd_pct):
             return False, f"Daily drawdown circuit breaker: {daily_pnl_pct:.2f}%"
 
-        if total_drawdown_pct >= self.max_total_dd_pct:
+        if reached(total_drawdown_pct, self.max_total_dd_pct):
             return False, f"Total drawdown stop: {total_drawdown_pct:.2f}% below the peak"
 
         # 2. Max open positions
         if len(open_positions) >= self.max_positions:
             return False, f"Max open positions ({self.max_positions}) reached"
 
-        if portfolio_var_pct > self.var_limit_pct:
+        if beyond(portfolio_var_pct, self.var_limit_pct):
             return False, (
                 f"Portfolio VaR limit breached: {portfolio_var_pct:.2f}% > "
                 f"{self.var_limit_pct:.2f}%"
             )
-        if portfolio_cvar_pct > self.cvar_limit_pct:
+        if beyond(portfolio_cvar_pct, self.cvar_limit_pct):
             return False, (
                 f"Portfolio CVaR limit breached: {portfolio_cvar_pct:.2f}% > "
                 f"{self.cvar_limit_pct:.2f}%"
@@ -196,7 +225,7 @@ class PortfolioRiskGuard:
             "forex": self.max_forex_pct,
         }.get(signal.asset_class, 100.0)
 
-        if class_total + signal.position_size_pct > limit:
+        if beyond(class_total + signal.position_size_pct, limit):
             return False, (
                 f"Class exposure limit: {signal.asset_class} would reach "
                 f"{class_total + signal.position_size_pct:.1f}% > {limit}%"
@@ -220,13 +249,15 @@ class PortfolioRiskGuard:
                     ).dropna().tail(30)
                     if len(aligned) >= 10:  # need at least 10 points
                         corr = float(aligned["new"].corr(aligned["pos"]))
-                        if abs(corr) > corr_threshold:
+                        if not measured(corr):
+                            return False, f"Risk unknown: correlation of {signal.asset} and {pos_asset}"
+                        if beyond(abs(corr), corr_threshold):
                             return False, (
                                 f"Correlation filter: {signal.asset} ↔ {pos_asset} "
                                 f"corr={corr:.2f} exceeds threshold {corr_threshold}"
                             )
-                except Exception:
-                    pass  # skip correlation check on error
+                except Exception as exc:
+                    return False, f"Risk unknown: correlation of {signal.asset} and {pos_asset} ({type(exc).__name__})"
 
         return True, "OK"
 
