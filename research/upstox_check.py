@@ -14,7 +14,7 @@ import argparse
 import json
 import sys
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time as time_of_day, timedelta
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -30,9 +30,11 @@ from src.experiment.upstox_prices import INSTRUMENTS, MARKET_INDEX, PriceError, 
 from src.risk.india_charges import IST
 
 OUT = ROOT / "data" / "validation" / "upstox_check.json"
-SAMPLE = ["RELIANCE", "HDFCBANK", "TCS", "CDSL", "KSB"]  # large, recently split or bonus, and less traded
+# Large, recently split or bonus, less traded, and three whose daily candle was reported a session late in December 2026.
+SAMPLE = ["RELIANCE", "HDFCBANK", "TCS", "CDSL", "KSB", "BHARTIARTL", "ETERNAL", "BHEL"]
 OLD_MINUTES = date(2022, 1, 31)  # minute history is documented from January 2022
 PLAN = [
+    ("time of day", "Run between 08:00 and 09:10 on a trading day, when the real daily command runs"),
     ("shares", "The public list of NSE shares contains the sample"),
     ("daily candles", "400 days per share: complete, no missing NSE sessions, yesterday included"),
     ("corporate actions", "Every dividend, bonus and split is readable"),
@@ -66,6 +68,14 @@ def last_session(day: date) -> date:
     while not CALENDAR.is_session(day):
         day -= timedelta(days=1)
     return day
+
+
+def check_time(now: datetime) -> tuple[str, str]:
+    """Yesterday's candle arriving by evening proves nothing about the morning, when the experiment needs it."""
+    local = now.astimezone(IST)
+    if CALENDAR.is_session(local.date()) and time_of_day(8) <= local.time() <= time_of_day(9, 10):
+        return "pass", f"Run at {local:%H:%M} on a trading day"
+    return "review", f"Run at {local:%a %H:%M}. Repeat between 08:00 and 09:10 on a trading day to see whether yesterday's prices arrive in time"
 
 
 def check_daily(api, keys: dict[str, str], today: date) -> tuple[str, str]:
@@ -178,6 +188,7 @@ def run(api, get, symbols: list[str], now: datetime) -> dict[str, dict]:
         text = f"{kinds.count('dividend')} dividends, {kinds.count('shares')} splits or bonuses; a person must check: {unknown}"
         return ("review" if unknown or not kinds else "pass"), text
 
+    record("time of day", lambda: check_time(now))
     record("shares", shares)
     if not keys:
         return results

@@ -2,13 +2,31 @@
 
 **Status: written and tested on invented answers. Never run against Upstox.**
 
-The data readers were written from Upstox's documentation. This check finds out what Upstox really returns, on five shares, while the rules can still change.
+The data readers were written from Upstox's documentation. This check finds out what Upstox really returns, on eight shares, while the rules can still change.
 
 ## What it can't do
 
 - It can't place orders. Upstox describes the [Analytics Token](https://upstox.com/developer/api-documentation/analytics-token) as free, valid for one year and read-only.
 - The script itself only allows GET requests to four Upstox data services and the public share list. Account, funds and order addresses are blocked.
 - It never opens the experiment's journal, and saves no prices and no token.
+
+## What Upstox's own pages say
+
+Read on 2 January 2027.
+
+- **Your use is allowed.** The [usage policy](https://upstox.com/developer/api-documentation/api-usage-policy/) permits storing market data, backtesting and paper trading for your own private use, without a separate exchange licence. Showing or passing the data to anyone else isn't allowed.
+- **The token is enough.** The [Analytics Token](https://upstox.com/developer/api-documentation/analytics-token/) covers historical data, fundamentals, market information and news without a fixed IP address. Since June 2026 it can also read account data, but only if you register a fixed IP. Don't register one: this project doesn't need your account.
+- **AI assistants: not confirmed yet.** So no Upstox price goes to Claude.
+
+An Upstox developer also [answered](https://community.upstox.com/t/historical-candle-v3-delisted-companies-no-trade-minutes-update-timing-and-private-use/19464) that companies which stop trading lose their history, demergers aren't adjusted, and minutes without trades may be missing or flat.
+
+Users report these, without an answer from Upstox yet. Each could affect the experiment:
+
+| Report | Why it matters | How it is handled |
+|---|---|---|
+| The newest daily candle sometimes arrives [a session late](https://community.upstox.com/t/historical-candle-v3-daily-candle-arrives-one-session-late-for-some-instruments/19757) for some shares | The morning run needs yesterday's close | Three of the named shares are now in the sample. Repeat the check on three mornings |
+| A few large dividends seem to be subtracted from older prices | The experiment adds dividends itself, so they could count twice | **Open.** Settle before registering |
+| Candles stamped 15:30 and 15:35 since 7 December 2026 | They may be closing-auction trades | The rules use 09:15 to 15:30 only. The check prints how many extra bars it saw |
 
 ## Steps
 
@@ -23,7 +41,8 @@ The data readers were written from Upstox's documentation. This check finds out 
 
 | Check | Needed before registering |
 |---|---|
-| Shares | All five are listed |
+| Time of day | Run between 08:00 and 09:10 on a trading day. Otherwise it says to repeat |
+| Shares | All eight are listed |
 | Daily candles | 253 or more sessions, none missing, yesterday included |
 | Corporate actions | Dividends, bonuses and splits are readable; compare two with the company's notices |
 | Split handling | Prices are always adjusted or always raw, not a mixture |

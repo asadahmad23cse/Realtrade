@@ -11,7 +11,13 @@ cd c:\Users\KRISH\Desktop\Trading
 python -m venv .venv
 .\.venv\Scripts\activate
 python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
+python -m pip install --require-hashes -r requirements.lock
+```
+
+`requirements.lock` holds the exact versions this project was tested with (Python 3.13 on Windows). `requirements.txt` only lists what the project uses directly. After changing it, make a new lock from this folder and run all tests:
+
+```powershell
+uv pip compile requirements.txt --generate-hashes --python-version 3.13 --python-platform windows -o requirements.lock
 ```
 
 ## 2. Optional Credentials

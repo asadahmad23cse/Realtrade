@@ -161,7 +161,7 @@
 
 ```bash
 cd Trading
-pip install -r requirements.txt
+pip install --require-hashes -r requirements.lock   # exact tested versions, Python 3.13 on Windows
 ```
 
 > **Optional packages**: `tensorflow` (LSTM + Transformer), `xgboost` / `lightgbm` (ensemble), `shap` (feature importance), `PyJWT` (dashboard auth), `optuna` (Bayesian tuning), `kiteconnect` (Zerodha live execution). The system degrades gracefully without any of these.

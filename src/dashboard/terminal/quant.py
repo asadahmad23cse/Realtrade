@@ -345,43 +345,64 @@ def held(feats: pd.DataFrame, history: pd.DataFrame, name: str) -> pd.Series:
     return state.ffill().fillna(0.0)
 
 
-def measure(daily: np.ndarray) -> dict:
-    grown = np.cumprod(1 + daily)
+def measure(line: np.ndarray) -> dict:
+    """Figures of a line that began at 1 just before its first value."""
+    daily = line[1:] / np.concatenate([[1.0], line[1:-1]]) - 1  # the first step includes the cost of a purchase on day one
     sd = daily.std(ddof=1)
-    return {"total": float(grown[-1] - 1), "yearly": float(grown[-1] ** (YEAR / len(daily)) - 1), "sharpe": float(daily.mean() / sd * math.sqrt(YEAR)) if sd else None,
-            "max_drawdown": float((grown / np.maximum.accumulate(np.maximum(grown, 1.0)) - 1).min())}
+    return {"total": float(line[-1] - 1), "sharpe": float(daily.mean() / sd * math.sqrt(YEAR)) if sd else None,
+            "max_drawdown": float((line / np.maximum.accumulate(np.maximum(line, 1.0)) - 1).min())}
+
+
+def account(opens: pd.Series, own: pd.Series, cost: float) -> dict:
+    """
+    One rupee that owns the share (1) or cash (0), valued at each open just after that open's trade.
+
+    A purchase or sale costs `cost` of the value when it happens, never before. So a position still held at the end
+    has paid to buy but not to sell: its gain is unrealised, and `if_sold` says what selling at the last open would leave.
+    Exactly: 1 + total = product of (1 + result) over finished trades x (1 + result) of the one still held.
+    """
+    price, holding = opens.to_numpy(), own.to_numpy()
+    swap = np.abs(np.diff(holding, prepend=0.0))
+    grown = np.concatenate([[1.0], 1 + holding[:-1] * (price[1:] / price[:-1] - 1)])
+    line = np.cumprod(grown * (1 - swap * cost))
+    trades, start = [], None
+    for i, now in enumerate(holding):
+        if now and start is None:
+            start = i
+        elif not now and start is not None:
+            trades.append((start, i, False))
+            start = None
+    if start is not None:
+        trades.append((start, len(price) - 1, True))
+    log = [{"from": opens.index[i].date().isoformat(), "to": opens.index[j].date().isoformat(), "entry": float(price[i]), "exit": float(price[j]), "open": still,
+            "result": float((1 - cost) ** (1 if still else 2) * price[j] / price[i] - 1), "if_sold": float((1 - cost) ** 2 * price[j] / price[i] - 1)}
+           for i, j, still in trades]
+    closed, held_now = [t for t in log if not t["open"]], log[-1] if log and log[-1]["open"] else None
+    return {**measure(line), "if_sold": float(line[-1] * (1 - cost if held_now else 1) - 1), "realised": float(np.prod([1 + t["result"] for t in closed]) - 1),
+            "unrealised": held_now["result"] if held_now else None, "closed": len(closed), "won": sum(t["result"] > 0 for t in closed),
+            "time_held": float(holding[:-1].mean()), "log": log, "line": line}
 
 
 def backtest(bars: pd.DataFrame, feats: pd.DataFrame, history: pd.DataFrame) -> dict:
-    """Own the share or hold cash. Trades at the next open, with charges and slippage on both sides."""
+    """Own the share or hold cash. Trades at the next open, with charges and slippage when they happen."""
     first = history["score"].first_valid_index()
     if first is None:
         raise ValueError("Too little history for a backtest")
-    opens = bars["Open"].loc[first:]
-    move = (opens.shift(-1) / opens - 1).iloc[1:-1]  # from each open to the next
+    opens = bars["Open"].loc[first:].iloc[1:]  # decided at one close, done at the next open
+    if len(opens) < 3:
+        raise ValueError("Too little history for a backtest")
     cost = round_trip(bars.index[-1].date()) / 2
-    hold = move.to_numpy().copy()
-    hold[0] -= cost
+    show = lambda out: {**out, "log": out["log"][::-1][:40], "line": [round(float(v), 4) for v in out["line"]]}  # noqa: E731
+    holding = account(opens, pd.Series(1.0, index=opens.index), cost)
+    steps = lambda out: np.diff(out["line"]) / out["line"][:-1]  # noqa: E731
     rules = []
     for name, title in STRATEGIES.items():
-        own = held(feats, history, name).loc[first:].shift(1).reindex(move.index).fillna(0.0)
-        swap = own.diff().fillna(own).abs()
-        daily = (own * move - swap * cost).to_numpy()
-        trades, start = [], None
-        for day, now in list(own.items()) + [(opens.index[-1], 0.0)]:
-            if now and start is None:
-                start = day
-            elif not now and start is not None:
-                trades.append({"from": start.date().isoformat(), "to": day.date().isoformat(), "entry": float(opens[start]), "exit": float(opens[day]),
-                               "result": float((1 - cost) ** 2 * opens[day] / opens[start] - 1), "open": bool(day == opens.index[-1] and own.iloc[-1])})
-                start = None
-        gap = daily - hold
+        out = account(opens, held(feats, history, name).shift(1).reindex(opens.index).fillna(0.0), cost)
+        gap = steps(out) - steps(holding)
         noise = gap.std(ddof=1) / math.sqrt(len(gap))
-        grown = np.cumprod(1 + daily)
-        rules.append({"id": name, "name": title, **measure(daily), "trades": len(trades), "won": sum(t["result"] > 0 for t in trades), "time_held": float(own.mean()),
-                      "t_against_holding": float(gap.mean() / noise) if noise else None, "log": trades[::-1][:40], "line": [round(float(v), 4) for v in grown]})
-    return {"from": move.index[0].date().isoformat(), "to": move.index[-1].date().isoformat(), "sessions": len(move), "cost_each_side": cost, "rules": rules,
-            "holding": {**measure(hold), "line": [round(float(v), 4) for v in np.cumprod(1 + hold)]}, "times": [int(t.timestamp()) for t in move.index]}
+        rules.append({"id": name, "name": title, **show(out), "t_against_holding": float(gap.mean() / noise) if noise > 1e-12 else None})
+    return {"from": opens.index[0].date().isoformat(), "to": opens.index[-1].date().isoformat(), "sessions": len(opens) - 1, "cost_each_side": cost,
+            "rules": rules, "holding": show(holding), "times": [int(t.timestamp()) for t in opens.index]}
 
 
 def study(bars: pd.DataFrame, benchmark: list[list] | None) -> dict:

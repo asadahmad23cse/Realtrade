@@ -63,20 +63,77 @@ class SignalTests(unittest.TestCase):
 
 
 class BacktestTests(unittest.TestCase):
-    def test_trades_multiply_to_the_line(self) -> None:
+    def steady(self, prices: list[float], own: list[float], cost: float = 0.0025) -> dict:
+        days = pd.bdate_range(end="2026-12-31", periods=len(prices))
+        return quant.account(pd.Series(prices, index=days, dtype=float), pd.Series(own, index=days, dtype=float), cost)
+
+    def check(self, out: dict) -> None:
+        """Finished trades and the one still held must explain the whole line, to the last digit."""
+        together = float(np.prod([1 + t["result"] for t in out["log"]]))
+        self.assertAlmostEqual(together, 1 + out["total"], places=12)
+        self.assertAlmostEqual((1 + out["realised"]) * (1 + (out["unrealised"] or 0.0)), 1 + out["total"], places=12)
+        self.assertEqual(out["closed"] + (out["unrealised"] is not None), len(out["log"]))
+        self.assertEqual(out["won"], sum(t["result"] > 0 for t in out["log"] if not t["open"]))
+
+    def test_a_held_position_has_one_result_everywhere(self) -> None:
+        # The reviewer's case: 100 to 100.40, never sold. The line said +0.14% while the log said -0.12%.
+        out = self.steady([100.0, 100.1, 100.2, 100.4], [1, 1, 1, 1])
+        self.check(out)
+        self.assertAlmostEqual(out["total"], 1.004 * 0.9975 - 1, places=12)
+        self.assertEqual((out["unrealised"], out["log"][0]["result"]), (out["log"][0]["result"],) * 2)
+        self.assertAlmostEqual(out["if_sold"], 1.004 * 0.9975**2 - 1, places=12)
+        self.assertAlmostEqual(out["if_sold"], out["log"][0]["if_sold"], places=12)
+        self.assertGreater(out["total"], 0)
+        self.assertLess(out["if_sold"], 0)
+        self.assertEqual((out["closed"], out["won"], out["realised"]), (0, 0, 0.0))  # nothing finished, so nothing was won
+
+    def test_a_sold_position_pays_both_sides_once(self) -> None:
+        out = self.steady([100.0, 104.0, 110.0, 50.0], [0, 1, 0, 0])
+        self.check(out)
+        self.assertAlmostEqual(out["total"], 110 / 104 * 0.9975**2 - 1, places=12)
+        self.assertEqual((out["if_sold"], out["unrealised"], out["closed"], out["won"]), (out["total"], None, 1, 1))
+
+    def test_trades_on_the_last_open_are_counted(self) -> None:
+        sold = self.steady([100.0, 100.0, 110.0], [1, 1, 0])
+        self.check(sold)
+        self.assertEqual((sold["closed"], sold["unrealised"]), (1, None))
+        self.assertAlmostEqual(sold["total"], 1.1 * 0.9975**2 - 1, places=12)
+        bought = self.steady([100.0, 100.0, 110.0], [0, 0, 1])
+        self.check(bought)
+        self.assertAlmostEqual(bought["total"], -0.0025, places=12)
+
+    def test_each_value_belongs_to_its_own_day(self) -> None:
+        jump = self.steady([100.0, 100.0, 150.0, 150.0], [1, 1, 1, 1], cost=0.0)
+        self.assertEqual([round(float(v), 9) for v in jump["line"]], [1.0, 1.0, 1.5, 1.5])  # the rise shows on the day of the higher price
+        out = quant.backtest(walk(), *worked())
+        self.assertEqual(out["times"][-1], int(walk().index[-1].timestamp()))
+        self.assertEqual((len(out["times"]), out["to"]), (out["sessions"] + 1, "2026-12-31"))
+
+    def test_every_rule_reconciles_on_random_prices(self) -> None:
+        rng = np.random.default_rng(7)
+        for _ in range(200):
+            n = int(rng.integers(3, 60))
+            self.check(self.steady(list(100 * np.exp(np.cumsum(rng.normal(0, 0.03, n)))), list(rng.integers(0, 2, n)), float(rng.uniform(0, 0.01))))
         out = quant.backtest(walk(), *worked())
         self.assertEqual({r["id"] for r in out["rules"]}, set(quant.STRATEGIES))
-        for rule in out["rules"]:
+        for rule in [*out["rules"], out["holding"]]:
             self.assertEqual(len(rule["line"]), len(out["times"]))
-            if rule["trades"] <= len(rule["log"]):
-                together = np.prod([1 + t["result"] for t in rule["log"]])
-                self.assertAlmostEqual(together, 1 + rule["total"], delta=0.02 * together, msg=rule["id"])
+            self.assertAlmostEqual((1 + rule["realised"]) * (1 + (rule["unrealised"] or 0.0)), 1 + rule["total"], places=12)
+
+    def test_always_holding_equals_the_benchmark(self) -> None:
+        feats, history = worked()
+        always = history.assign(score=history["score"].where(history["score"].isna(), 9.0))
+        out = quant.backtest(walk(), feats, always)
+        rule = next(r for r in out["rules"] if r["id"] == "quant")
+        for field in ("total", "if_sold", "sharpe", "max_drawdown", "unrealised", "line"):
+            self.assertEqual(rule[field], out["holding"][field], field)
+        self.assertIsNone(rule["t_against_holding"])
 
     def test_a_rule_that_never_buys_earns_nothing(self) -> None:
         feats, history = worked()
         quiet = history.assign(score=history["score"].where(history["score"].isna(), 0.0))
         rule = next(r for r in quant.backtest(walk(), feats, quiet)["rules"] if r["id"] == "quant")
-        self.assertEqual((rule["total"], rule["trades"], rule["time_held"]), (0.0, 0, 0.0))
+        self.assertEqual((rule["total"], rule["closed"], rule["unrealised"], rule["time_held"]), (0.0, 0, None, 0.0))
 
 
 class StatisticsTests(unittest.TestCase):

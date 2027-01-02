@@ -71,6 +71,19 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(self.statuses(FakeApi(), lambda url: {})["holidays"], "fail")
         self.assertEqual(check.run(FakeApi(), answers, ["NOPE"], NOW)["shares"]["status"], "fail")
 
+    def test_a_run_at_another_time_needs_a_repeat(self) -> None:
+        for now, expected in ((NOW, "pass"), (NOW.replace(hour=9, minute=10), "pass"), (NOW.replace(hour=20), "review"), (datetime(2027, 2, 13, 8, 30, tzinfo=IST), "review")):
+            self.assertEqual(check.check_time(now)[0], expected, now)
+
+    def test_one_late_share_is_named(self) -> None:
+        class OneLate(FakeApi):
+            def candles(self, key, start, end):
+                found = super().candles(key, start, end)
+                return found.iloc[:-1] if key.endswith("INE2") and len(found) > 200 else found
+        row = check.run(OneLate(), answers, ["AAA", "BBB"], NOW)["daily candles"]
+        self.assertEqual(row["status"], "fail")
+        self.assertRegex(row["detail"], "BBB|INE2|2027-02-09")
+
     def test_refused_token_stops_everything(self) -> None:
         api = FakeApi()
         api.candles = MagicMock(side_effect=PermissionError("refused"))

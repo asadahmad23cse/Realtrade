@@ -171,11 +171,11 @@ class AddressTests(TerminalCase):
         self.client = TestClient(api.app)
 
     def test_every_address_only_reads(self) -> None:
-        mine = [r for r in routes.router.routes if r.path.startswith("/api/terminal/")]
+        mine = {path: set(found) for path, found in api.app.openapi()["paths"].items() if path.startswith("/api/terminal/")}
         self.assertEqual(len(mine), 19)
-        for route in mine:
-            self.assertEqual(route.methods, {"GET"}, route.path)
-            self.assertEqual(self.client.post(route.path).status_code, 405)
+        for path, ways in mine.items():
+            self.assertEqual(ways, {"get"}, path)
+            self.assertEqual([self.client.request(way, path).status_code for way in ("POST", "PUT", "PATCH", "DELETE")], [405] * 4, path)
 
     def test_answers_are_valid_json(self) -> None:
         for name in ("status", "indices", "overview", "scanner", "candles?symbol=AAA&frame=1W", "company?symbol=CCC", "portfolio", "risk", "experiment",

@@ -21,7 +21,7 @@ const WORK = [
 export const workflows = (name) => h('ul', { class: 'list' }, WORK.map(([title, need, text]) => h('li', {}, h('div', { class: 'grow' }, title, h('small', {}, need)), h('button', { class: 'btn', 'aria-label': `Copy prompt: ${title}`, onclick: () => copy(`${text(name || 'the company')}\n\n${RULES}`, 'Prompt copied') }, icon('copy'), 'Copy'))));
 export function askClaude(name) {
   drawer(h('h2', {}, `Ask Claude about ${name}`), [h('section', {}, h('p', { class: 'soft' }, 'Claude isn’t connected. Copy a prompt, open Claude and attach the documents.')), h('section', {}, workflows(name)),
-    h('section', {}, h('p', { class: 'soft' }, 'Prompts contain the company’s name and no market prices. NSE and Upstox don’t allow passing their prices on.'))]);
+    h('section', {}, h('p', { class: 'soft' }, 'Prompts contain the company’s name and no market prices. NSE doesn’t allow passing prices on, and Upstox hasn’t confirmed it for AI assistants.'))]);
 }
 
 /** Checks the shape of a scores file before the real command sees it. It saves nothing. */
@@ -53,9 +53,9 @@ export function claudePage(page) {
       h('button', { class: 'btn main', style: { 'margin-top': '10px' }, onclick: () => keepFile('scores.json', JSON.stringify(rows, null, 2), 'application/json') }, icon('file'), 'Save scores.json')));
   };
   const rules = h('div', {});
-  page.replaceChildren(h('div', { class: 'top' }, h('h1', {}, 'Claude'), tag('off', 'Not connected')), note('info', 'You copy a prompt into Claude yourself. Nothing is sent from this app.'),
+  page.replaceChildren(h('div', { class: 'top' }, h('h1', {}, 'Claude'), tag('off', 'Not connected here')), note('info', 'This page sends nothing. Copy a prompt yourself, or let Claude read selected records through the read-only link. See docs/claude.md.'),
     h('div', { class: 'grid c3' }, panel('Research prompts', {}, workflows()), panel('Check a scores file', { right: 'Nothing is saved here' }, box, h('div', { style: { margin: '10px 0' } }, h('button', { class: 'btn main', onclick: check }, 'Check answer')), out), rules));
   rules.className = 'panel';
-  fill(rules, () => api('assistant'), (a) => [h('header', {}, h('h2', {}, 'Claude can’t')), h('div', { class: 'body' }, h('p', { class: 'soft' }, 'These also apply to any later automatic connection.'), h('ul', { class: 'list' }, a.may_not.map((t) => h('li', {}, tag('off', t)))),
+  fill(rules, () => api('assistant'), (a) => [h('header', {}, h('h2', {}, 'Claude can’t')), h('div', { class: 'body' }, h('p', { class: 'soft' }, 'The read-only link has no tool for any of these.'), h('ul', { class: 'list' }, a.may_not.map((t) => h('li', {}, tag('off', t)))),
     h('h3', { style: { margin: '14px 0 4px' } }, 'Every answer must show'), pairs([['Kinds of statement', a.sections.join(', ')], ['Always', a.required.join(', ')]]), h('p', { class: 'soft', style: { 'margin-top': '10px' } }, a.never_sent))]);
 }

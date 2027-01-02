@@ -8,6 +8,8 @@ from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+from fastapi.testclient import TestClient
+
 from src.dashboard import api, experiment_status
 from src.dashboard.experiment_status import ReadOnlyJournal, status
 from src.experiment.results_drift import DESIGN
@@ -79,8 +81,12 @@ class PageTests(StoppingTests):
         self.assertNotIn("innerHTML", api.experiment_page())
         for page in Path(api.STATIC_DIR).glob("*.html"):
             self.assertIn('href="/experiment"', page.read_text(encoding="utf-8"), page.name)
-        routes = {r.path: r.methods for r in api.app.routes if "experiment" in r.path}
-        self.assertEqual(routes, {"/experiment": {"GET"}, "/api/experiment": {"GET"}, "/api/terminal/experiment": {"GET"}})
+        # The published schema and real answers, because the objects in app.routes differ between FastAPI versions.
+        routes = {path: set(found) for path, found in api.app.openapi()["paths"].items() if "experiment" in path}
+        self.assertEqual(routes, {"/experiment": {"get"}, "/api/experiment": {"get"}, "/api/terminal/experiment": {"get"}})
+        client = TestClient(api.app)
+        for path in routes:
+            self.assertEqual([client.request(way, path).status_code for way in ("POST", "PUT", "PATCH", "DELETE")], [405] * 4, path)
 
 
 for name in [n for n in dir(StoppingTests) if n.startswith("test_")]:

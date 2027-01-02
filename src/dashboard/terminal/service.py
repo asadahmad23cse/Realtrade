@@ -16,7 +16,8 @@ from src.dashboard.terminal.yahoo import INDICES, SECTORS, Yahoo, newest
 from src.execution.broker import LIVE_TRADING_ENABLED
 from src.experiment.journal import JournalError
 from src.experiment.results_drift import DESIGN
-from src.research import experiment_log
+from src.research import experiment_log, verdicts
+from src.research.verdicts import MARKET_TEST
 from src.risk.india_charges import IST, delivery_charges
 from src.risk.kelly import PortfolioRiskGuard
 
@@ -27,15 +28,6 @@ MISSING_PAPER = [
     ("Partial fills", "The simulator can model them, but the paper account doesn't store them."),
     ("Comparison with Nifty 500", "Needs daily account values. They start with the first trade."),
 ]
-MARKET_TEST = Path("research_log/console_signal.json")  # written by research/console_signal.py
-FAMILIES = {
-    "india_selection": ("Indian share selection rules", "Failed", "No rule beat both benchmarks after costs in 2020-2026."),
-    "india_selection_plan": ("Plan for the share selection test", "Plan", "Written before the final years were opened."),
-    "model_scope": ("One model per share or one shared model", "Failed", "Neither ranked shares reliably."),
-    "console_signal": ("Quant terminal signal, all shares", "Failed", "Shares marked BUY did not beat the other shares by enough."),
-    "btc_single_input": ("Bitcoin inputs, one at a time", "Failed", "None stayed significant after counting every trial."),
-    "btc_walk_forward": ("Bitcoin models, walk-forward", "Failed", "No model made money after costs."),
-}
 # What the journal page may show of each kind of record. Reactions, strong or weak groups, scores and returns are
 # deliberately absent: with a company's name beside them, anyone could look up the price and defeat the blinding.
 JOURNAL_TEXT = {
@@ -104,8 +96,8 @@ class Terminal:
              "note": "Needs your read-only token and your approval. It can't place orders."},
             {"id": "results", "name": "Results announcements", "use": "Exact publication times for the experiment", "state": "off", "label": "No source", "date": None,
              "note": "Needs a licensed feed, or times you copy by hand from the exchange."},
-            {"id": "claude", "name": "Claude", "use": "Scoring filings", "state": "off", "label": "Not connected", "date": None,
-             "note": "You copy a prompt into Claude and save its answer as a file."},
+            {"id": "claude", "name": "Claude", "use": "Scoring filings", "state": "off", "label": "Not connected here", "date": None,
+             "note": "Optional read-only link, set up in Claude (docs/claude.md). It never passes on prices. This app can't see whether it is in use."},
         ]
 
     def alerts(self, sources: list[dict]) -> list[dict]:
@@ -184,7 +176,7 @@ class Terminal:
     def scanner(self) -> dict:
         loaded = self.nse.load()
         return {"date": loaded["date"].isoformat(), "fresh": clock.freshness(loaded["date"], self.now()), "rows": self.nse.rows(self.names()),
-                "notice": "No trading rule has passed testing, so nothing here is a recommendation."}
+                "notice": f"{self.proven()}. Nothing here is a recommendation."}
 
     def candles(self, symbol: str, frame: str) -> dict:
         now = self.now()
@@ -333,7 +325,7 @@ class Terminal:
             {"rule": "At least one share", "passed": quantity > 0, "detail": f"{quantity:,} shares, set by " + ("the accepted loss" if by_loss <= by_limit else f"the {cap:g}% position limit")},
             {"rule": "Account limits", "passed": allowed, "detail": "Within every limit" if allowed else reason},
             {"rule": "Easy to trade", "passed": share is not None and share < 0.01, "detail": "Unknown" if share is None else f"{share:.3%} of a normal day's value (limit 1%)"},
-            {"rule": "Validated trading rule", "passed": False, "detail": "None has passed testing yet"},
+            {"rule": "Validated trading rule", "passed": False, "detail": self.proven()},
         ]
         return {"symbol": symbol, "quantity": quantity, "value": value, "size_pct": size_pct, "loss_at_stop": quantity * loss_each + costs,
                 "costs": costs, "charges": buy.total + sell.total, "slippage": costs - buy.total - sell.total,
@@ -356,22 +348,23 @@ class Terminal:
         return [{"case": name, "by_4": r["pass_at_4"], "by_8": r["pass_by_8"]} for name, r in saved["results"].items()]
 
     def research(self) -> dict:
-        rows = experiment_log.read(self._log) if self._log else experiment_log.read()
-        families = []
-        for name in dict.fromkeys(r["family"] for r in rows):
-            mine = [r for r in rows if r["family"] == name]
-            title, verdict, text = FAMILIES.get(name, (name, "Recorded", ""))
-            families.append({"id": name, "title": title, "verdict": verdict, "text": text, "trials": len(mine),
-                             "rows": [{"at": r["at"], "params": r["params"], "metrics": r["metrics"], "note": r["note"]} for r in mine]})
-        return {"trials": len(rows), "families": families}
+        """Studies and their verdicts, worked out from the trial log."""
+        found = verdicts.summary(experiment_log.read(self._log) if self._log else experiment_log.read())
+        for family in found["families"]:
+            family["rows"] = [{"at": r["at"], "params": r["params"], "metrics": r["metrics"], "note": r["note"]} for r in family["rows"]]
+        return found
+
+    def proven(self) -> str:
+        """One sentence about whether any rule may be trusted, from the same records."""
+        passed = self.research()["passed"]
+        return f"Passed its test: {', '.join(passed)}. A person must still approve it" if passed else "No trading rule has passed testing"
 
     def decisions(self, limit: int = 500) -> dict:
         """Newest first. The experiment's own records are shown without anything that hints at an outcome."""
         rows = []
         for family in self.research()["families"]:
-            last = family["rows"][-1]
-            rows.append({"at": last["at"], "kind": "Research", "subject": family["title"], "title": family["verdict"],
-                         "detail": f"{family['trials']} trial{'s' if family['trials'] > 1 else ''}. {family['text']}"})
+            count = f"{family['trials']} trial{'s' if family['trials'] > 1 else ''}. " if family["trials"] else ""
+            rows.append({"at": family["at"], "kind": "Research", "subject": family["title"], "title": family["verdict"], "detail": count + family["text"]})
         for trade in self.paper_history():
             rows.append({"at": trade["timestamp"], "kind": "Paper trade", "subject": trade["asset"], "title": trade["signal"], "detail": trade["outcome"] or "Open"})
         state = "No experiment journal yet"
@@ -390,11 +383,11 @@ class Terminal:
         return {"rows": rows[:limit], "total": len(rows), "integrity": state}
 
     def assistant(self) -> dict:
-        """The boundary a future Claude connection must keep to. Nothing is sent anywhere today."""
-        return {"connected": False, "message": "Claude isn't connected. You copy a prompt into Claude yourself.",
+        """The boundary of the read-only link in src/assistant/server.py. This app itself sends nothing."""
+        return {"connected": False, "message": "This page doesn't talk to Claude. Claude can read selected records through the optional read-only link (docs/claude.md).",
                 "may_not": ["Place orders", "Change risk limits", "Change a registered experiment", "See hidden results", "See broker details"],
                 "sections": ["facts", "calculations", "statistics", "hypotheses", "interpretation", "contradicting", "missing"],
-                "required": ["sources with publication times", "model", "date", "uncertainty"], "never_sent": "NSE and Upstox prices: their terms don't allow passing them on."}
+                "required": ["sources with publication times", "model", "date", "uncertainty"], "never_sent": "Market prices. NSE doesn't allow passing them on, and Upstox hasn't confirmed it for AI assistants."}
 
     # ---- system --------------------------------------------------------------------------------------------
 
