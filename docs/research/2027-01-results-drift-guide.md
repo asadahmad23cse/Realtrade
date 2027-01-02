@@ -8,6 +8,8 @@ Everything is on paper. Use PowerShell in the project folder.
 2. Add it to `.env` yourself and never share it: `UPSTOX_ANALYTICS_TOKEN=...`
 3. Register the rules: `python research/results_drift.py register`
 
+Before registering, run the [Upstox check](2027-01-upstox-check.md). Its answers may still change the rules, which is impossible afterwards.
+
 ## Before each season
 
 Run this after the quarter ends and before results start. It takes about 35 minutes because of Upstox's request limits.

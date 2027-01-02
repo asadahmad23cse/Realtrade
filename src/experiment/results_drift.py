@@ -23,7 +23,7 @@ from src.experiment.nse_calendar import CALENDAR, CalendarError
 from src.risk.india_charges import IST, delivery_charges, rates_on
 
 DESIGN = {
-    "version": 2,
+    "version": 3,
     "universe_size": 500,
     "turnover_sessions": 126,
     "covered_companies": 30,
@@ -48,7 +48,7 @@ DESIGN = {
     "decision_seasons": [4, 8],
     "best_events_removed": 10,
     "confidence": 0.95,
-    "secondary_confidence": 1 - 0.05 / 7,  # arms C2, D, E, F, S, R and Claude's ranking
+    "secondary_confidence": 1 - 0.05 / 8,  # arms C2, D, E, F, S, S_after, R and Claude's ranking
     "average_ignores_moves_above": 0.25,  # one company's split must not shift the market average
     # Minimum evidence. With 10% noise per trade, 100 trades give a standard error equal to the 1%
     # hurdle; 40 in each of four seasons gives 0.8%, and no single season can carry the result.
@@ -61,6 +61,7 @@ DESIGN = {
     # Secondary variant S: also counts the move after a market-hours announcement on the same day.
     "close_time": "15:30",
     "same_day_base_minutes": 15,          # oldest acceptable last trade before the announcement
+    "same_day_start_minutes": 15,         # S_after: longest acceptable wait for the first trade after it
     "resamples": 5000,
 }
 
@@ -104,26 +105,60 @@ def reaction_day(published: datetime) -> date:
     return CALENDAR.session_on_or_after(day)
 
 
-def same_day_move(event: dict, minutes: pd.DataFrame | None) -> tuple[str, float]:
+def same_day_moves(event: dict, minutes: pd.DataFrame | None, index_minutes: pd.DataFrame | None) -> dict:
     """
-    Move from the last trade before a market-hours announcement to that day's last trade.
+    The company's and the market's move on the day of a market-hours announcement, from two starting points.
 
-    minutes: one-minute bars indexed by start time. The starting price comes from a bar that had
-    ended when the results came out, so nothing that happened before the announcement is counted.
+    minutes: one-minute bars indexed by start time.
+    before: the last bar that had ended at publication. It can include up to `gap_seconds` of trading from
+        before the announcement, so an early leak in that gap is counted.
+    after: the open of the first bar that began after publication. It contains nothing from before the
+        announcement, but misses the reaction during the first `missed_seconds`.
+    A time without seconds may be up to 59 seconds later than it says; both starting points allow for that.
     """
     published = datetime.fromisoformat(event["published_at"]).astimezone(IST)
     day = published.date()
     if not CALENDAR.is_session(day) or not at_ist(day, DESIGN["entry_time"]) <= published < at_ist(day, DESIGN["close_time"]):
-        return "outside_hours", 0.0
+        return {"before": "outside_hours", "after": "outside_hours"}
     if event.get("time_source") != "exchange":
-        return "unreliable_time", np.nan
+        return {"before": "unreliable_time", "after": "unreliable_time"}
     if minutes is None or minutes.empty:
-        return "no_minutes", np.nan
-    ended = minutes.index + pd.Timedelta(minutes=1)
-    before = minutes[ended <= published]
-    if before.empty or published - ended[len(before) - 1] > timedelta(minutes=DESIGN["same_day_base_minutes"]):
-        return "no_clean_base", np.nan
-    return "ok", float(minutes["close"].iloc[-1] / before["close"].iloc[-1] - 1)
+        return {"before": "no_minutes", "after": "no_minutes"}
+    if index_minutes is None or index_minutes.empty:
+        return {"before": "no_index_minutes", "after": "no_index_minutes"}
+    unsure = 59 if published.second == 0 and published.microsecond == 0 else 0
+    latest = published + timedelta(seconds=unsure)
+    out = {"timing": {"time_uncertainty_seconds": unsure}}
+
+    def move(bars: pd.DataFrame, start: float) -> float:
+        return float(bars["close"].iloc[-1] / start - 1)
+
+    def last_ended(bars: pd.DataFrame) -> pd.DataFrame:
+        ended = bars.index + pd.Timedelta(minutes=1)
+        recent = published - ended <= timedelta(minutes=DESIGN["same_day_base_minutes"])
+        return bars[(ended <= published) & recent].tail(1)
+
+    base, index_base = last_ended(minutes), last_ended(index_minutes)
+    if base.empty or index_base.empty:
+        out["before"] = "no_clean_base"
+    else:
+        ended = base.index[0] + pd.Timedelta(minutes=1)
+        gap = (published - ended).total_seconds()
+        # The bar's last trade happened somewhere inside its minute, so its age is only known as a range.
+        out["timing"] |= {"base_bar_start": base.index[0].isoformat(), "base_price": float(base["close"].iloc[0]),
+                          "gap_seconds": gap, "base_age_seconds": [gap, gap + 60 + unsure]}
+        out |= {"before": "ok", "before_moves": [move(minutes, base["close"].iloc[0]), move(index_minutes, index_base["close"].iloc[0])]}
+
+    first = minutes[(minutes.index >= latest)
+                    & (minutes.index <= latest + timedelta(minutes=DESIGN["same_day_start_minutes"]))].head(1)
+    if first.empty or first.index[0] not in index_minutes.index:
+        out["after"] = "no_clean_start"
+    else:
+        begins = first.index[0]
+        out["timing"] |= {"after_bar_start": begins.isoformat(), "after_price": float(first["open"].iloc[0]),
+                          "missed_seconds": (begins - published).total_seconds()}
+        out |= {"after": "ok", "after_moves": [move(minutes, first["open"].iloc[0]), move(index_minutes, index_minutes.loc[begins, "open"])]}
+    return out
 
 
 def momentum(prices: Prices, position: int) -> pd.Series:
@@ -182,7 +217,8 @@ def decide(event: dict, universe: dict, prices: Prices, bars: dict[str, float], 
     key = member["key"]
     out = {"season": event["period"], "symbol": event["symbol"], "session": day.isoformat(),
            "deadline": deadline.isoformat(), "threshold": bars["reaction"],
-           "threshold_same_day": bars["reaction_same_day"], "status": "ok"}
+           "threshold_same_day": bars["reaction_same_day"], "threshold_after_minute": bars["reaction_after_minute"],
+           "status": "ok"}
     if now >= deadline:
         return {**out, "status": "late"}
     position = prices.close.index.get_loc(pd.Timestamp(day))
@@ -201,13 +237,17 @@ def decide(event: dict, universe: dict, prices: Prices, bars: dict[str, float], 
     out |= {"reaction": reaction, "strong": reaction >= bars["reaction"], "covered": member["covered"],
             "momentum_ok": bool(mine > past.median())}
 
-    status, moved = same_day_move(event, minutes)
-    index_status, index_moved = same_day_move(event, index_minutes)
-    if status == "ok" and index_status != "ok":
-        status = "no_index_minutes"
-    combined = (1 + moved) * (1 + own) - (1 + index_moved) * (1 + market) if status in ("ok", "outside_hours") else None
-    return {**out, "same_day_status": status, "reaction_same_day": combined,
-            "strong_same_day": None if combined is None else bool(combined >= bars["reaction_same_day"])}
+    sameday = same_day_moves(event, minutes, index_minutes)
+    if "timing" in sameday:
+        out["same_day_timing"] = sameday["timing"]
+    for name, suffix in (("before", "same_day"), ("after", "after_minute")):
+        status, combined = sameday[name], None
+        if status in ("ok", "outside_hours"):
+            moved, index_moved = sameday.get(f"{name}_moves", (0.0, 0.0))
+            combined = (1 + moved) * (1 + own) - (1 + index_moved) * (1 + market)
+        out |= {f"{suffix}_status": status, f"reaction_{suffix}": combined,
+                f"strong_{suffix}": None if combined is None else bool(combined >= bars[f"reaction_{suffix}"])}
+    return out
 
 
 def _leg(prices: Prices, key: str, start: int, actions: list[Action]) -> dict | None:
@@ -247,7 +287,7 @@ def round_trip_cost(slippage: float, day: date) -> float:
 
 
 def random_picks(seed: str, group: pd.DataFrame) -> set[str]:
-    """As many companies as the event rule chose that day, drawn at random from all who reported."""
+    """As many companies as the event rule chose that day, drawn at random from all who reported for that season."""
     count = int(group["strong"].sum())
     rng = random.Random(hashlib.sha256(f"{seed}|{group['session'].iloc[0]}".encode()).hexdigest())
     return set(rng.sample(sorted(group.index), count))
@@ -271,7 +311,7 @@ def assemble(decisions: dict, outcomes: dict, scores: dict, picks: dict, seed: s
             "season": decision["season"], "session": decision["session"], "reaction": decision["reaction"],
             "strong": decision["strong"], "covered": decision["covered"], "momentum_ok": decision["momentum_ok"],
             "score": score, "picked": key in picks and picks[key]["_at"] < deadline,
-            "strong_same_day": decision.get("strong_same_day"),
+            "strong_same_day": decision.get("strong_same_day"), "strong_after_minute": decision.get("strong_after_minute"),
             "gross": outcome["normal"]["gross"], "price_only": outcome["normal"]["price_only"],
             "delayed_gross": delayed["gross"] if delayed["status"] == "ok" else np.nan,
             "net": outcome["normal"]["gross"] - round_trip_cost(DESIGN["slippage"], entry),
@@ -284,7 +324,7 @@ def assemble(decisions: dict, outcomes: dict, scores: dict, picks: dict, seed: s
     frame["week"] = iso["year"].astype(str) + "-" + iso["week"].astype(str)
     # Drawn from every decision made that day, so the draw can't depend on how things turned out.
     decided = pd.DataFrame.from_dict({k: d for k, d in decisions.items() if d["status"] == "ok"}, orient="index")
-    drawn = set().union(*(random_picks(seed, group) for _, group in decided.groupby("session")))
+    drawn = set().union(*(random_picks(seed, group) for _, group in decided.groupby(["season", "session"])))
     frame["random"] = frame.index.isin(drawn)
     strong = frame["strong"].astype(bool)
     frame["C"], frame["C2"] = strong, strong & frame["covered"]
@@ -292,6 +332,8 @@ def assemble(decisions: dict, outcomes: dict, scores: dict, picks: dict, seed: s
     frame["F"], frame["R"] = frame["picked"], frame["random"]
     frame["S"] = frame["strong_same_day"].eq(True)
     frame["S_known"] = frame["strong_same_day"].notna()
+    frame["S_after"] = frame["strong_after_minute"].eq(True)
+    frame["S_after_known"] = frame["strong_after_minute"].notna()
     return frame
 
 
@@ -417,3 +459,31 @@ def verdict(frame: pd.DataFrame, seasons: int) -> dict:
     else:
         decision = "inconclusive: stop" if seasons == DESIGN["decision_seasons"][-1] else "inconclusive: continue unchanged"
     return {**checks, "decision": decision}
+
+
+def is_final(decision: str) -> bool:
+    return not decision.endswith(("continue", "continue unchanged"))
+
+
+def checkpoints(frame: pd.DataFrame, finished: list[tuple[str, bool]], known: dict[str, str] | None = None) -> list[dict]:
+    """
+    Every decision point reached, in order, up to the first final decision. Later seasons can't undo it.
+
+    finished: finished seasons in order, and whether each holds enough evidence to count.
+    known: decisions already recorded. They stand, and are not calculated again.
+    Both the real report and the power simulation use this function.
+    """
+    known, finished, reached = known or {}, finished[:DESIGN["maximum_seasons"]], []
+    counted = [name for name, enough in finished if enough]
+    for number in (DESIGN["futility_seasons"], *DESIGN["decision_seasons"]):
+        if number > len(counted):
+            break
+        used, key = counted[:number], str(number)
+        result = {"decision": known[key]} if key in known else verdict(frame[frame["season"].isin(used)], number)
+        reached.append({"checkpoint": key, "seasons_used": used, **result})
+        if is_final(result["decision"]):
+            return reached
+    if len(finished) == DESIGN["maximum_seasons"]:
+        reached.append({"checkpoint": "maximum", "seasons_used": counted,
+                        "decision": "insufficient evidence after the maximum number of seasons: stop"})
+    return reached

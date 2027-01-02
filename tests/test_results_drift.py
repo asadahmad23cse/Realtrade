@@ -23,7 +23,7 @@ from src.experiment.upstox_prices import TOKEN, PriceError, Upstox, parse_instru
 from src.risk.india_charges import IST
 
 SEASON = "2026-12-31"
-BARS = {"reaction": 0.04, "reaction_same_day": 0.04}
+BARS = {"reaction": 0.04, "reaction_same_day": 0.04, "reaction_after_minute": 0.04}
 
 
 def ist(text: str) -> datetime:
@@ -61,7 +61,8 @@ def minute_bars(day: str, changes: dict[str, float], start: float = 100.0) -> pd
     close.iloc[0] = start
     for clock, price in changes.items():
         close[pd.Timestamp(f"{day} {clock}", tz=IST)] = price
-    return pd.DataFrame({"close": close.ffill()})
+    close = close.ffill()
+    return pd.DataFrame({"open": close.shift(1).fillna(start), "close": close})
 
 
 class TempCase(unittest.TestCase):
@@ -228,6 +229,202 @@ class EvidenceTests(unittest.TestCase):
         self.assertAlmostEqual(other["no_costs_for_either_group"]["advantage"], main["advantage"] + 0.0055)
 
 
+class StoppingTests(TempCase):
+    """Seasons written straight into the journal, so that each one's result is known."""
+    periods = ["2026-12-31", "2027-03-31", "2027-06-30", "2027-09-30"]
+    later = ist("2027-12-20T09:00")
+
+    def setUp(self) -> None:
+        super().setUp()
+        small = patch.dict(DESIGN, {"resamples": 500, "minimum_strong": 5, "minimum_others": 10, "minimum_strong_weeks": 2})
+        small.start()
+        self.addCleanup(small.stop)
+        app.register(self.journal, ist("2027-01-04T08:00"), "abc")
+
+    def add_season(self, period: str, effect: float, count: int = 20) -> None:
+        start = date.fromisoformat(period) + timedelta(days=15)
+        at = datetime.combine(start, time(8), IST)
+        names = [f"{period}-{i}" for i in range(count)]
+        self.journal.add("universe", period, {"companies": {n: {"key": n, "covered": False} for n in names}}, at)
+        for i, name in enumerate(names):
+            key, strong = drift.event_id(period, name), i % 3 == 0
+            day = start + timedelta(days=7 * (i % 4))
+            gross = (effect if strong else 0.0) + 0.001 * (i % 2)
+            leg = {"status": "ok", "gross": gross, "price_only": gross, "entry_session": (day + timedelta(days=1)).isoformat()}
+            self.journal.add("event", key, {"symbol": name, "period": period, "published_at": at.isoformat()}, at)
+            self.journal.add("decision", key, {
+                "season": period, "symbol": name, "session": day.isoformat(), "status": "ok", "strong": strong, "covered": False,
+                "momentum_ok": True, "reaction": 0.0, "deadline": datetime.combine(day + timedelta(days=1), time(9, 15), IST).isoformat()}, at)
+            self.journal.add("outcome", key, {"normal": leg, "delayed": leg}, at)
+
+    def decisions(self, now: datetime) -> dict:
+        return {k: v["decision"] for k, v in app.report(self.journal, now)["decisions"].items()}
+
+    def test_reviewers_stop_is_not_reversed_even_if_nobody_looked(self) -> None:
+        for period, effect in zip(self.periods, (-0.03, -0.03, 0.05, 0.05)):
+            self.add_season(period, effect)
+        out = app.report(self.journal, self.later)  # the first report ever run comes after all four seasons
+        self.assertEqual({k: v["decision"] for k, v in out["decisions"].items()}, {"2": "stop: no effect"})
+        self.assertEqual((out["ended"], out["counted"]), (True, 4))
+        self.assertEqual(out["result"], {"checkpoint": "2", "decision": "stop: no effect", "seasons_used": self.periods[:2]})
+        with self.assertRaisesRegex(ValueError, "ended"):
+            app.add_universe(self.journal, "2027-12-31", {}, {}, ist("2028-01-03T09:00"))
+
+    def test_final_verdict_outlives_later_seasons_and_changed_code(self) -> None:
+        for period, effect in zip(self.periods[:2], (-0.03, -0.03)):
+            self.add_season(period, effect)
+        self.assertEqual(self.decisions(ist("2027-06-20T09:00")), {"2": "stop: no effect"})
+        rows = self.journal.verify()
+        for period in self.periods[2:]:
+            self.add_season(period, 0.10)
+        with patch.object(drift, "verdict", return_value={"decision": "pass to extended paper trading"}) as again:
+            self.assertEqual(self.decisions(self.later), {"2": "stop: no effect"})
+            again.assert_not_called()
+        self.assertTrue(self.journal.contains_hash(rows[1]))
+
+    def test_recorded_continue_stands_when_corrected_code_disagrees(self) -> None:
+        for period in self.periods[:2]:
+            self.add_season(period, 0.05)
+        self.assertEqual(self.decisions(ist("2027-06-20T09:00")), {"2": "continue"})
+        for period in self.periods[2:]:
+            self.add_season(period, 0.05)
+        answers = {2: "stop: no effect", 4: "fail: abandon"}
+        with patch.object(drift, "verdict", side_effect=lambda frame, n: {"decision": answers[n]}):
+            self.assertEqual(self.decisions(self.later), {"2": "continue", "4": "fail: abandon"})
+
+    def test_pass_is_final_too_and_is_recorded_once(self) -> None:
+        for period in self.periods:
+            self.add_season(period, 0.05)
+        first = app.report(self.journal, self.later)
+        self.assertEqual([v["decision"] for v in first["decisions"].values()], ["continue", "pass to extended paper trading"])
+        self.assertIn("arms", first["result"])
+        stored = self.journal.read("verdict")
+        self.assertNotIn("primary", stored["2"])  # early figures stay hidden, in the journal as well
+        self.assertAlmostEqual(stored["4"]["primary"]["advantage"], first["result"]["primary"]["advantage"])
+        count = self.journal.verify()[0]
+        self.assertEqual(app.report(self.journal, self.later + timedelta(days=9))["decisions"], first["decisions"])
+        self.assertEqual(self.journal.verify()[0], count)
+
+    def test_closed_season_and_season_order_are_fixed(self) -> None:
+        self.add_season(self.periods[1], 0.0)
+        app.report(self.journal, self.later)
+        row = {"symbol": f"{self.periods[1]}-0", "period": self.periods[1], "published_at": "2027-12-19T18:00:00+05:30", "source": "x"}
+        self.assertEqual(list(app.add_events(self.journal, [row], self.later).values()), ["this season is closed"])
+        with self.assertRaisesRegex(ValueError, "in order"):
+            app.add_universe(self.journal, self.periods[0], {}, {}, self.later)
+
+    def test_nothing_is_shown_before_the_first_decision_point(self) -> None:
+        self.add_season(self.periods[0], 0.05)
+        out = app.report(self.journal, ist("2027-04-10T09:00"))
+        self.assertEqual((out["counted"], out["result"], out["decisions"]), (1, None, {}))
+        self.assertNotIn("advantage", json.dumps(out))
+
+    def test_daily_records_the_decision_without_a_report(self) -> None:
+        for period in self.periods[:2]:
+            self.add_season(period, -0.03)
+        app.daily(self.journal, FakeSource(flat_prices(pd.bdate_range("2027-01-04", periods=20))), lambda: ist("2027-06-20T09:00"))
+        self.assertEqual(self.journal.read("verdict")["2"]["decision"], "stop: no effect")
+
+    def test_every_order_of_decisions(self) -> None:
+        keep, unsure = "continue", "inconclusive: continue unchanged"
+        names = [str(n) for n in range(10)]
+        frame = pd.DataFrame({"season": names})
+        cases = [
+            (["stop: no effect"], 8, ["2"]), ([keep, "fail: abandon"], 8, ["2", "4"]), ([keep, "pass to extended paper trading"], 8, ["2", "4"]),
+            ([keep, unsure, "inconclusive: stop"], 8, ["2", "4", "8"]), ([keep, unsure], 7, ["2", "4"]), ([], 1, []),
+        ]
+        for answers, seasons, expected in cases:
+            with patch.object(drift, "verdict", side_effect=[{"decision": a} for a in answers]):
+                points = drift.checkpoints(frame, [(n, True) for n in names[:seasons]])
+            self.assertEqual([p["checkpoint"] for p in points], expected)
+        with patch.object(drift, "verdict", side_effect=[{"decision": keep}, {"decision": unsure}]):
+            points = drift.checkpoints(frame, [(n, int(n) < 7) for n in names] + [("10", True)])
+        self.assertEqual([p["checkpoint"] for p in points], ["2", "4", "maximum"])  # an 11th season can't rescue it
+        self.assertTrue(drift.is_final(points[-1]["decision"]))
+
+    def test_simulation_and_report_reach_the_same_decisions(self) -> None:
+        import research.results_drift_power as power
+        rng = np.random.default_rng(5)
+        small = patch.object(power, "REPORTERS", 120)
+        small.start()
+        self.addCleanup(small.stop)
+        seen = set()
+        for trial, net in enumerate((-0.05, -0.02, 0.0, 0.04, 0.10)):
+            journal = Journal(self.folder / f"{trial}.db")
+            app.register(journal, ist("2027-01-04T08:00"), "abc")
+            seasons = [power.season(rng, s, {**power.DEFAULT, "net": net}).assign(season=p) for s, p in enumerate(self.periods)]
+            frame = pd.concat(seasons, ignore_index=True)
+            for arm in ("C2", "D", "E", "F", "R", "S", "S_after"):
+                frame[arm] = frame["C"]
+            frame = frame.assign(S_known=True, S_after_known=True, score=np.nan)
+            for p in self.periods:
+                journal.add("universe", p, {"companies": {"A": {"key": "K"}}}, ist("2027-01-05T08:00"))
+                journal.add("event", p, {"period": p}, ist("2027-01-05T08:00"))
+                journal.add("decision", p, {"season": p, "status": "late"}, ist("2027-01-05T08:00"))
+            with patch.object(drift, "assemble", return_value=frame):
+                real = {k: v["decision"] for k, v in app.report(journal, self.later)["decisions"].items()}
+            simulated = {p["checkpoint"]: p["decision"] for p in drift.checkpoints(frame, [(p, True) for p in self.periods])}
+            self.assertEqual(real, simulated)
+            seen.add(tuple(real.values()))
+        self.assertGreater(len(seen), 1)
+
+
+class OverlapTests(TempCase):
+    """Late results of one quarter are still open when the next quarter's results arrive."""
+    first, second = "2026-12-31", "2027-03-31"
+
+    def test_changed_companies_settle_in_their_own_season(self) -> None:
+        app.register(self.journal, ist("2027-01-04T08:00"), "abc")
+        sessions = pd.bdate_range("2027-03-01", "2027-06-10")
+        prices = flat_prices(sessions, names=("K1", "K2", "K3"))
+        members = {self.first: {"A": "K1", "BOTH": "K3"}, self.second: {"B": "K2", "BOTH": "K3"}}
+        for period, names in members.items():
+            self.journal.add("universe", period, {"companies": {n: {"key": k, "covered": True} for n, k in names.items()}}, ist("2027-04-02T08:00"))
+        days = {(self.first, "A"): "2027-04-20", (self.first, "BOTH"): "2027-04-20", (self.second, "B"): "2027-04-21", (self.second, "BOTH"): "2027-04-22"}
+        rows = [{"symbol": s, "period": p, "published_at": f"{d}T18:00:00+05:30", "source": "x"} for (p, s), d in days.items()]
+        asked = []
+
+        class Strict(FakeSource):
+            def prices(self, keys):
+                asked.append(tuple(sorted(keys)))
+                known = lambda f: f.loc[:pd.Timestamp(now.date()) - timedelta(days=1), keys]
+                return Prices(known(prices.open), known(prices.close))
+
+        for day in prices.close.index[prices.close.index >= "2027-04-20"]:
+            now = datetime.combine(day.date(), time(8), IST)
+            if any(app.waiting(self.journal)):
+                app.daily(self.journal, Strict(prices), lambda: now)
+            tonight = [row for row in rows if row["published_at"].startswith(day.date().isoformat())]
+            self.assertEqual(app.add_events(self.journal, tonight, datetime.combine(day.date(), time(19), IST)), {})
+        self.assertEqual({d["status"] for d in self.journal.read("decision").values()}, {"ok"})
+        self.assertEqual(set(self.journal.read("outcome")), {drift.event_id(p, s) for p, s in days})
+        self.assertEqual(set(asked), {("K1", "K3"), ("K2", "K3")})
+
+    def test_open_trade_of_the_old_season_does_not_block_the_new_one(self) -> None:
+        app.register(self.journal, ist("2027-01-04T08:00"), "abc")
+        for period, name, key in ((self.first, "A", "K1"), (self.second, "B", "K2")):
+            self.journal.add("universe", period, {"companies": {name: {"key": key, "covered": True}}}, ist("2027-04-02T08:00"))
+        for period, name, session in ((self.first, "A", "2027-04-21"), (self.second, "B", "2027-04-20")):
+            self.journal.add("decision", f"{period}|{name}", {
+                "season": period, "symbol": name, "session": session, "status": "ok", "strong": False, "reaction": 0.0,
+                "deadline": ist("2027-04-22T09:15").isoformat()}, ist("2027-04-21T20:00"))
+        prices = flat_prices(pd.bdate_range("2027-04-01", "2027-06-30"))
+        last = prices.close.index[prices.close.index.get_loc("2027-04-20") + 1 + DESIGN["holding_sessions"] + DESIGN["delay_sessions"]]
+        known = Prices(prices.open.loc[:last], prices.close.loc[:last])
+        counts = app.daily(self.journal, FakeSource(known), lambda: datetime.combine(last.date() + timedelta(days=1), time(8), IST))
+        self.assertEqual(counts["settled"], 1)
+        self.assertEqual(list(self.journal.read("outcome")), [f"{self.second}|B"])
+        self.assertEqual(list(app.waiting(self.journal)[1]), [f"{self.first}|A"])
+
+    def test_random_group_is_drawn_within_each_season(self) -> None:
+        leg = {"status": "ok", "gross": 0.0, "price_only": 0.0, "entry_session": "2027-04-21"}
+        decisions = {f"{p}|{i}": {"season": p, "session": "2027-04-20", "status": "ok", "strong": p == self.first and i < 5, "covered": False,
+                                  "momentum_ok": True, "reaction": 0.0, "deadline": ist("2027-04-21T09:15").isoformat(), "_at": ist("2027-04-20T20:00")}
+                     for p in (self.first, self.second) for i in range(20)}
+        frame = drift.assemble(decisions, {k: {"normal": leg, "delayed": leg} for k in decisions}, {}, {}, "seed")
+        self.assertEqual(frame[frame["R"]].groupby("season").size().to_dict(), {self.first: 5})
+
+
 class CalendarTests(unittest.TestCase):
     def test_2027_matches_the_circular(self) -> None:
         weekdays = [d.date() for d in pd.bdate_range("2027-01-01", "2027-12-31")]
@@ -351,15 +548,53 @@ class SameDayTests(unittest.TestCase):
         rising = minute_bars("2027-01-12", {"14:00": 105.0})
         self.assertAlmostEqual(self.decide("2027-01-12T13:00:20", own, rising)["reaction_same_day"], 1.05 * 1.02 - 1.05 * 1.005)
 
-    def test_bar_still_running_at_the_announcement_is_not_the_base(self) -> None:
-        own = minute_bars("2027-01-12", {"13:00": 110.0})  # may hold trades from both sides of 13:00:30
-        self.assertEqual(drift.same_day_move({"published_at": "2027-01-12T13:00:30+05:30", "time_source": "exchange"}, own)[1], 0.10000000000000009)
+    def test_early_move_in_the_gap_is_counted_by_one_start_and_not_the_other(self) -> None:
+        # Everything happens in the minute of the announcement, before 13:00:50.
+        own, flat = minute_bars("2027-01-12", {"13:00": 110.0}), minute_bars("2027-01-12", {})
+        out = self.decide("2027-01-12T13:00:50", own, flat)
+        self.assertAlmostEqual(out["reaction_same_day"], 1.10 * 1.02 - 1.005)
+        self.assertAlmostEqual(out["reaction_after_minute"], 1.02 - 1.005)
+        self.assertEqual((out["strong_same_day"], out["strong_after_minute"]), (True, False))
+        timing = out["same_day_timing"]
+        self.assertEqual((timing["gap_seconds"], timing["base_age_seconds"], timing["missed_seconds"]), (50, [50, 110], 10))
+        self.assertEqual((timing["base_price"], timing["after_price"], timing["time_uncertainty_seconds"]), (100, 110, 0))
+
+    def test_time_without_seconds_allows_for_the_whole_minute(self) -> None:
+        own, flat = minute_bars("2027-01-12", {"13:00": 110.0}), minute_bars("2027-01-12", {})
+        out = self.decide("2027-01-12T13:00:00", own, flat)
+        timing = out["same_day_timing"]
+        self.assertEqual((timing["time_uncertainty_seconds"], timing["missed_seconds"], timing["base_age_seconds"]), (59, 60, [0, 119]))
+        self.assertAlmostEqual(out["reaction_after_minute"], 1.02 - 1.005)
+        exact = self.decide("2027-01-12T13:01:00.5", own, flat)["same_day_timing"]
+        self.assertEqual((exact["time_uncertainty_seconds"], exact["missed_seconds"]), (0, 59.5))
+
+    def test_late_start_uses_the_market_from_the_same_minute(self) -> None:
+        own = minute_bars("2027-01-12", {"13:08": 105.0})
+        own = own[(own.index < ist("2027-01-12T13:00")) | (own.index >= ist("2027-01-12T13:07"))]
+        market = minute_bars("2027-01-12", {"13:03": 101.0, "14:00": 102.01})
+        out = self.decide("2027-01-12T13:00:20", own, market)
+        self.assertEqual(out["same_day_timing"]["missed_seconds"], 400)
+        self.assertAlmostEqual(out["reaction_after_minute"], 1.05 * 1.02 - 1.01 * 1.005)
+
+    def test_later_start_keeps_the_whole_first_minute(self) -> None:
+        own, flat = minute_bars("2027-01-12", {"13:01": 110.0}), minute_bars("2027-01-12", {})
+        out = self.decide("2027-01-12T13:00:20", own, flat)
+        self.assertEqual(out["same_day_timing"]["after_price"], 100)  # where that minute opened, not where it closed
+        self.assertAlmostEqual(out["reaction_after_minute"], 1.10 * 1.02 - 1.005)
+
+    def test_no_trade_after_the_announcement_is_unknown(self) -> None:
+        bars = minute_bars("2027-01-12", {})
+        out = self.decide("2027-01-12T15:29:30", bars, bars)
+        self.assertEqual((out["same_day_status"], out["after_minute_status"], out["strong_after_minute"]), ("ok", "no_clean_start", None))
+        quiet = bars[bars.index < ist("2027-01-12T13:00")]
+        self.assertEqual(self.decide("2027-01-12T13:00:20", quiet, bars)["after_minute_status"], "no_clean_start")
 
     def test_after_hours_equals_the_primary(self) -> None:
         for source in ("exchange", "news"):
             out = self.decide("2027-01-12T18:00:00", source=source)
-            self.assertEqual(out["same_day_status"], "outside_hours")
+            self.assertEqual((out["same_day_status"], out["after_minute_status"]), ("outside_hours", "outside_hours"))
             self.assertAlmostEqual(out["reaction_same_day"], out["reaction"])
+            self.assertAlmostEqual(out["reaction_after_minute"], out["reaction"])
 
     def test_doubtful_data_is_left_out_not_guessed(self) -> None:
         bars = minute_bars("2027-01-12", {})
@@ -463,7 +698,7 @@ class InputTests(TempCase):
     def test_slow_download_past_the_open_is_late(self) -> None:
         app.add_events(self.journal, [self.row], self.now)
         prices = flat_prices(pd.bdate_range("2027-01-04", "2027-01-13"))
-        times = iter([ist("2027-01-14T09:10")] * 3 + [ist("2027-01-14T09:16")])
+        times = iter([ist("2027-01-14T09:10")] * 3 + [ist("2027-01-14T09:16")] * 2)
         self.assertEqual(app.daily(self.journal, FakeSource(prices), lambda: next(times))["late"], 1)
 
     def test_missing_actions_wait_and_then_count_as_late(self) -> None:
@@ -576,6 +811,8 @@ class FullSeasonTests(TempCase):
         app.register(self.journal, ist("2027-01-04T07:00"), "abc")
         for day in sessions[(sessions >= "2027-01-04") & (sessions <= "2028-01-31")]:
             morning = datetime.combine(day.date(), time(8), IST)
+            if app.final_verdict(self.journal):
+                break
             known = [frame.loc[:day - timedelta(days=1)] for frame in prices]
             for period in periods:
                 if 1 <= (day.date() - date.fromisoformat(period)).days <= 8 and period not in self.journal.read("universe"):
@@ -590,11 +827,10 @@ class FullSeasonTests(TempCase):
         return app.report(self.journal, ist("2028-01-31T09:00"))
 
     def test_thin_season_is_not_counted(self) -> None:
-        self.run_seasons(0.004)
         with patch.object(drift, "evidence_problems", side_effect=lambda f, n: {"x": ["thin"]} if set(f["season"]) == {"2027-03-31"} else {}):
-            out = app.report(self.journal, ist("2028-01-31T09:00"))
+            out = self.run_seasons(0.004)
         self.assertEqual((out["finished"], out["counted"]), (4, 3))
-        self.assertEqual(list(out["result"]), ["seasons_used", "decision"])  # still only the hidden two-season check
+        self.assertEqual(list(out["result"]), ["checkpoint", "decision", "seasons_used"])  # still only the hidden two-season check
 
     def test_planted_drift_passes(self) -> None:
         out = self.run_seasons(0.004)
@@ -603,12 +839,11 @@ class FullSeasonTests(TempCase):
         self.assertEqual(out["result"]["decision"], "pass to extended paper trading")
         self.assertGreater(out["result"]["primary"]["advantage"], 0.03)
 
-    def test_reversal_fails_and_early_results_stay_hidden(self) -> None:
+    def test_reversal_stops_after_two_seasons_without_showing_figures(self) -> None:
         out = self.run_seasons(-0.002)
-        self.assertEqual(out["result"]["decision"], "fail: abandon")
-        early = app.report(self.journal, ist("2027-05-01T09:00"))
-        self.assertIsNone(early["result"])
-        self.assertNotIn("advantage", json.dumps(early))
+        self.assertEqual(out["result"], {"checkpoint": "2", "decision": "stop: no effect", "seasons_used": ["2026-12-31", "2027-03-31"]})
+        self.assertTrue(out["ended"])
+        self.assertNotIn("advantage", json.dumps([out, self.journal.read("verdict")], default=str))
 
 
 if __name__ == "__main__":

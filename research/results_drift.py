@@ -107,6 +107,11 @@ def add_universe(journal: Journal, period: str, instruments: dict[str, str], his
     registration(journal)
     if now.astimezone(IST).date() <= date.fromisoformat(quarter_end(period)):
         raise ValueError("Fix the universe after the quarter ends")
+    ended = final_verdict(journal)
+    if ended:
+        raise ValueError(f"The experiment has ended: {ended['decision']}. No new season can be added")
+    if any(other > period for other in journal.read("universe")):
+        raise ValueError("A later season is already fixed. Seasons must be added in order")
     size, span = DESIGN["universe_size"], DESIGN["turnover_sessions"]
     prices = to_prices(history, list(instruments.values()))
     recent = prices.close.index[-span:]
@@ -133,6 +138,7 @@ def add_events(journal: Journal, rows: list[dict], now: datetime) -> dict[str, s
     """Record announcements. Returns the reason for every row that was not accepted."""
     registration(journal)
     universes, known, refused = journal.read("universe"), journal.read("event"), {}
+    closed = journal.read("season")
     for number, row in enumerate(rows, 2):
         name = f"line {number} ({row.get('symbol', '?')})"
         try:
@@ -156,6 +162,8 @@ def add_events(journal: Journal, rows: list[dict], now: datetime) -> dict[str, s
             refused[name] = f"no universe fixed for {period}"
         elif symbol not in universes[period]["companies"]:
             refused[name] = "not one of this season's companies"
+        elif period in closed:
+            refused[name] = "this season is closed"
         elif published < universes[period]["_at"]:
             refused[name] = "published before the universe was fixed"
         elif key in known:
@@ -250,7 +258,7 @@ def daily(journal: Journal, source, clock) -> dict[str, int]:
         prices = source.prices([c["key"] for c in universe["companies"].values()])
         prices.check_calendar()
         past = journal.read("decision")
-        bars = {field: drift.threshold(season, past, field) for field in ("reaction", "reaction_same_day")}
+        bars = {field: drift.threshold(season, past, field) for field in ("reaction", "reaction_same_day", "reaction_after_minute")}
         for key, event in undecided.items():
             if event["period"] != season or not drift.decision_due(event, prices, clock()):
                 continue
@@ -259,7 +267,7 @@ def daily(journal: Journal, source, clock) -> dict[str, int]:
             decision = drift.decide(event, universe, prices, bars, now)
             if decision["status"] not in ("late", "no_price"):
                 own = market = None
-                if drift.same_day_move(event, None)[0] == "no_minutes":  # published in market hours, exact time known
+                if drift.same_day_moves(event, None, None)["before"] == "no_minutes":  # published in market hours, exact time known
                     day = datetime.fromisoformat(event["published_at"]).astimezone(IST).date()
                     own = minutes(instrument, day)
                     if day not in index_minutes:
@@ -276,8 +284,10 @@ def daily(journal: Journal, source, clock) -> dict[str, int]:
             counts["strong"] += decision.get("strong", False)
             counts["decided" if decision["status"] == "ok" else decision["status"]] += 1
         for key, decision in unsettled.items():
+            if decision["season"] != season:
+                continue  # seasons overlap, and each has its own companies
             instrument = universe["companies"][decision["symbol"]]["key"]
-            if decision["season"] != season or drift.settle(decision, instrument, prices) is None:
+            if drift.settle(decision, instrument, prices) is None:
                 continue
             try:
                 outcome = drift.settle(decision, instrument, prices, source.actions(instrument))
@@ -287,6 +297,9 @@ def daily(journal: Journal, source, clock) -> dict[str, int]:
             journal.add("outcome", key, outcome, clock())
             counts["settled"] += 1
             counts["needs_review"] += needs_review(outcome)
+    closed, now = journal.read("season"), clock()
+    if any(season_over(season, now) for season in universes if season not in closed):
+        review_seasons(journal, now)
     return counts
 
 
@@ -325,19 +338,22 @@ def resolve(journal: Journal, key: str, factor: float, ex_date: str, source: str
                                     "dividends": dividends, "source": source}, now)
 
 
-def report(journal: Journal, now: datetime) -> dict:
-    """
-    Progress, without results until a registered decision point.
+def final_verdict(journal: Journal) -> dict | None:
+    return next((v for v in journal.read("verdict").values() if drift.is_final(v["decision"])), None)
 
-    Looking at returns early tempts anyone to stop or change rules at a lucky moment. A finished season
-    with too little evidence doesn't count towards the decision points; that is judged from counts only.
+
+def review_seasons(journal: Journal, now: datetime) -> tuple[pd.DataFrame, dict]:
+    """
+    Counts for each season. Records every newly finished season and every decision point reached.
+
+    Once recorded, neither changes: not with later data, corrected code or more seasons.
     """
     seed = registration(journal)["_at"].isoformat()
     undecided, unsettled = waiting(journal)
     decisions, outcomes = journal.read("decision"), resolved_outcomes(journal)
     events, scores, picks, universes = (journal.read(kind) for kind in ("event", "score", "pick", "universe"))
     frame = drift.assemble(decisions, outcomes, scores, picks, seed)
-    seasons, finished, counted = {}, 0, []
+    seasons, closed = {}, journal.read("season")
     earlier_done = True
     for season in sorted(universes):
         mine = {k: d for k, d in decisions.items() if d["season"] == season}
@@ -352,40 +368,61 @@ def report(journal: Journal, now: datetime) -> dict:
             **{name: statuses.count(name) for name in ("late", "no_price", "unclear_action")},
             "could_not_buy": sum(k in outcomes and outcomes[k]["normal"]["status"] == "no_entry" for k in mine),
             "scored": sum(k in scores for k in mine), "waiting": pending, "needs_review": review}
-        over = now.astimezone(IST).date() > date.fromisoformat(season) + timedelta(days=DESIGN["season_open_days"])
-        earlier_done = earlier_done and over and not pending and not review
+        over = season_over(season, now)
+        earlier_done = earlier_done and (season in closed or (over and not pending and not review))
         if not earlier_done:
             continue
-        finished += 1
-        problems = drift.evidence_problems(usable, 1)
-        short = [line for lines in problems.values() for line in lines]
-        if recorded < DESIGN["minimum_reported_share"] * len(universes[season]["companies"]):
-            short.append("too few of the season's companies were recorded")
-        if recorded and len(usable) < (1 - DESIGN["maximum_missing_share"]) * recorded:
-            short.append("too many recorded events have no usable result")
-        seasons[season]["too_little_evidence"] = short
-        if not short:
-            counted.append(season)
-    out = {"seasons": seasons, "finished": finished, "counted": len(counted), "result": None,
-           "amendments": [a["reason"] for a in journal.read("amendment").values()]}
-    points = [n for n in (DESIGN["futility_seasons"], *DESIGN["decision_seasons"]) if n <= len(counted)]
-    if points:
-        used = counted[:points[-1]]
-        chosen = frame[frame["season"].isin(used)]
-        result = drift.verdict(chosen, len(used))
-        if len(used) == DESIGN["futility_seasons"]:
-            result = {"decision": result["decision"]}
-        else:
-            level = DESIGN["secondary_confidence"]
-            result["arms"] = {arm: drift.advantage(chosen, chosen[arm], confidence=level) for arm in ("C", "C2", "D", "E", "F", "R")}
-            known = chosen[chosen["S_known"]]
-            result["arms"]["S"] = drift.advantage(known, known["S"], confidence=level)
-            result["same_day_unknown"] = int((~chosen["S_known"]).sum())
-            result["claude_skill"] = drift.claude_skill(chosen)
-            result["sensitivity"] = drift.sensitivities(chosen)
-        out["result"] = {"seasons_used": used, **result}
-    if finished >= DESIGN["maximum_seasons"] and len(counted) < DESIGN["decision_seasons"][-1]:
-        out["stop"] = "insufficient evidence after the maximum number of seasons: stop"
+        if season not in closed:
+            short = [line for lines in drift.evidence_problems(usable, 1).values() for line in lines]
+            if recorded < DESIGN["minimum_reported_share"] * len(universes[season]["companies"]):
+                short.append("too few of the season's companies were recorded")
+            if recorded and len(usable) < (1 - DESIGN["maximum_missing_share"]) * recorded:
+                short.append("too many recorded events have no usable result")
+            journal.add("season", season, {"enough_evidence": not short, "too_little_evidence": short}, now)
+            closed[season] = {"enough_evidence": not short, "too_little_evidence": short}
+        seasons[season]["too_little_evidence"] = closed[season]["too_little_evidence"]
+
+    known = {key: v["decision"] for key, v in journal.read("verdict").items()}
+    if not any(map(drift.is_final, known.values())):
+        finished = [(season, closed[season]["enough_evidence"]) for season in sorted(closed)]
+        for point in drift.checkpoints(frame, finished, known):
+            if point["checkpoint"] in known:
+                continue
+            if point["checkpoint"] == str(DESIGN["futility_seasons"]):  # no figures this early, not even in the journal
+                point = {name: point[name] for name in ("checkpoint", "seasons_used", "decision")}
+            journal.add("verdict", point["checkpoint"], point, now)
+    return frame, seasons
+
+
+def season_over(season: str, now: datetime) -> bool:
+    return now.astimezone(IST).date() > date.fromisoformat(season) + timedelta(days=DESIGN["season_open_days"])
+
+
+def report(journal: Journal, now: datetime) -> dict:
+    """
+    Progress, without results until a registered decision point.
+
+    Looking at returns early tempts anyone to stop or change rules at a lucky moment. A finished season
+    with too little evidence doesn't count towards the decision points; that is judged from counts only.
+    """
+    frame, seasons = review_seasons(journal, now)
+    closed, verdicts = journal.read("season"), list(journal.read("verdict").values())
+    out = {"seasons": seasons, "finished": len(closed), "counted": sum(s["enough_evidence"] for s in closed.values()),
+           "ended": final_verdict(journal) is not None,
+           "decisions": {v["checkpoint"]: {"decision": v["decision"], "recorded_at": v["_at"].isoformat()} for v in verdicts},
+           "result": None, "amendments": [a["reason"] for a in journal.read("amendment").values()]}
+    if verdicts:
+        out["result"] = {name: value for name, value in verdicts[-1].items() if name != "_at"}
+    judged = [v for v in verdicts if v["checkpoint"] in map(str, DESIGN["decision_seasons"])]
+    if judged:
+        chosen = frame[frame["season"].isin(judged[-1]["seasons_used"])]
+        level = DESIGN["secondary_confidence"]
+        arms = {arm: drift.advantage(chosen, chosen[arm], confidence=level) for arm in ("C", "C2", "D", "E", "F", "R")}
+        for arm in ("S", "S_after"):
+            known = chosen[chosen[f"{arm}_known"]]
+            arms[arm] = drift.advantage(known, known[arm], confidence=level)
+            out["result"][f"{arm}_unknown"] = int((~chosen[f"{arm}_known"]).sum())
+        out["result"] |= {"arms": arms, "claude_skill": drift.claude_skill(chosen), "sensitivity": drift.sensitivities(chosen)}
     return out
 
 

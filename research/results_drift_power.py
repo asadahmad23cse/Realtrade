@@ -4,8 +4,8 @@ How often would the results experiment pass, if the true advantage were X?
     python research/results_drift_power.py             write research_log/results_drift_power.json
     python research/results_drift_power.py --check     rerun and compare with the saved file
 
-Synthetic data only. Every simulated experiment goes through the real `verdict`, in the real order:
-the two-season check, then four seasons, then eight. Results depend on SEED and RUNS, not on the
+Synthetic data only. Every simulated experiment goes through `checkpoints`, the same function the real
+report uses: two counted seasons, then four, then eight, ending at the first final decision. Results depend on SEED and RUNS, not on the
 number of processes.
 
 Assumptions: 500 reporters a season in six result weeks. A 20-session return has 10% company noise.
@@ -73,29 +73,24 @@ def season(rng: np.random.Generator, number: int, case: dict) -> pd.DataFrame:
 def chunk(task: tuple[int, int, dict]) -> Counter:
     scenario, number, case = task
     rng, out = np.random.default_rng([SEED, scenario, number]), Counter()
-    middle, last = drift.DESIGN["decision_seasons"]
+    middle = drift.DESIGN["decision_seasons"][0]
     for _ in range(CHUNK):
-        # As in `report`: a season with too little evidence is skipped, up to the maximum number of seasons.
         seasons = [season(rng, s, case) for s in range(drift.DESIGN["maximum_seasons"])]
-        counted = [s for s in seasons if not drift.evidence_problems(s, 1)]
-        judge = lambda n: drift.verdict(pd.concat(counted[:n], ignore_index=True), n)
-        if len(counted) < middle:
-            out["thin"] += 1
-            continue
-        at_middle = judge(middle)
-        out["judged"] += 1
-        out["covered"] += at_middle["primary"]["low"] <= case["net"] <= at_middle["primary"]["high"]
-        if judge(drift.DESIGN["futility_seasons"])["decision"].startswith("stop"):
-            out["stopped_early"] += 1
-        elif at_middle["decision"].startswith("pass"):
-            out["pass_middle"] += 1
-            out["pass_any"] += 1
-        elif at_middle["decision"].startswith("fail"):
-            out["fail_middle"] += 1
-        elif len(counted) < last:
-            out["thin"] += 1
-        else:
-            out["pass_any"] += judge(last)["decision"].startswith("pass")
+        finished = [(str(n), not drift.evidence_problems(s, 1)) for n, s in enumerate(seasons)]
+        points = {p["checkpoint"]: p for p in drift.checkpoints(pd.concat(seasons, ignore_index=True), finished)}
+        at_middle = points.get(str(middle), {"decision": ""})
+        counted = [s for s, (_, enough) in zip(seasons, finished) if enough]
+        if len(counted) >= middle:  # also when stopped earlier, so the check of the range isn't a selected sample
+            four = pd.concat(counted[:middle], ignore_index=True) if "primary" not in at_middle else None
+            primary = at_middle["primary"] if four is None else drift.advantage(four, four["C"])
+            out["judged"] += 1
+            out["covered"] += primary["low"] <= case["net"] <= primary["high"]
+        last = list(points.values())[-1]
+        out["stopped_early"] += last["checkpoint"] == str(drift.DESIGN["futility_seasons"])
+        out["pass_middle"] += at_middle["decision"].startswith("pass")
+        out["fail_middle"] += at_middle["decision"].startswith("fail")
+        out["pass_any"] += last["decision"].startswith("pass")
+        out["thin"] += last["checkpoint"] == "maximum"
     return out
 
 

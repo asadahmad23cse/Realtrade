@@ -2,7 +2,7 @@
 
 **Status: built, not yet registered.** It becomes fixed when `python research/results_drift.py register` writes these rules to the journal, before the first event. The exact values are in `DESIGN` in `src/experiment/results_drift.py`. If the rules, the calculation code or a registered tax rate change afterwards, every command refuses to run. A code correction needs `amend` with a reason, which every report then shows. A rule can't be amended.
 
-Version 2 (January 2027) corrects version 1 after an independent review. Nothing had been registered under version 1.
+Version 3 (January 2027) corrects earlier versions after two independent reviews. Nothing had been registered under them.
 
 This is a paper experiment. It cannot place orders.
 
@@ -36,13 +36,14 @@ Liquid Indian stocks with the strongest market reaction to quarterly results ear
 | E | C, if Claude scored the results 4 or 5 |
 | F | Claude's own picks, using outside tools only |
 | S | Same as C, but the reaction also counts the move after a market-hours announcement ([rules](2027-01-results-drift-same-day.md)) |
+| S_after | A check on S that starts after the announcement |
 | R | As many random companies as C chose that day |
 
 ## Measurement
 
 **Primary:** arm C's average return after costs, minus the average return of the season's other reporters before costs.
 
-The 95% range is the wider of two: resampling whole result weeks, and the spread between seasons. Secondary comparisons use 99.3% ranges (5% shared by seven) and cannot rescue the primary result.
+The 95% range is the wider of two: resampling whole result weeks, and the spread between seasons. Secondary comparisons use 99.4% ranges (5% shared by eight) and cannot rescue the primary result.
 
 **Net against gross is intentional.** The question is whether buying these shares beats leaving the money where it is, and only the strong group is traded. This is the stricter choice. The report also shows the result with the same costs for both groups and with no costs. Both are higher by roughly the round-trip cost, and neither can change the decision.
 
@@ -66,11 +67,15 @@ These checks use counts only, never returns. A season that fails is not counted,
 | After 4 counted seasons | **Pass:** at least +1%, range above zero, still positive at double slippage and without the 10 best events. **Fail:** zero or less, or range entirely below +1%. Otherwise continue unchanged. |
 | After 8 counted seasons | Same test, then stop |
 
+**Decisions are taken in order, and the first final one stands.** If the two-season check says stop, strong later seasons can't reverse it, even if nobody ran `report` in between. A pass is final too. `daily` and `report` write each finished season and each decision to the journal. Later data, corrected code or more seasons can't change them. After a final decision, no new season can be added.
+
+If 10 calendar seasons pass without a final decision, the experiment ends as insufficient evidence.
+
 Until a decision point, `report` shows only counts, so nobody can react to a lucky or unlucky start.
 
 ## What the test can and can't detect
 
-Recalculated after the corrections, by running synthetic seasons through the real decision code:
+Recalculated in January 2027 with the same stopping function as the real report. The pass rates did not change, because the simulation already stopped in order:
 
 | True advantage after costs | Pass at 4 seasons | Pass by 8 | Too little evidence |
 |---|---:|---:|---:|
@@ -88,7 +93,7 @@ Recalculated after the corrections, by running synthetic seasons through the rea
 | +2%, strong stocks independent | 67.0% | 99.1% | 0.0% |
 | +2%, edge varies 2% by season | 17.9% | 46.7% | 0.0% |
 | +3%, only 9% of reactions strong | 42.5% | 71.8% | 18.6% |
-| +3%, only 6% of reactions strong | 0.0% | 0.0% | 100.0% |
+| +3%, only 6% of reactions strong | 0.0% | 0.0% | 99.9% |
 
 Unless stated, strong stocks partly move together (1.2% monthly). Assumptions, seeds, every result and the code fingerprint are in [results_drift_power.json](../../research_log/results_drift_power.json). `python research/results_drift_power.py --check` repeats the run exactly and takes about 8 minutes. With 2,000 runs, a 4% rate is accurate to about ±0.9 points; with 1,000 runs, a 50% rate to about ±3.
 

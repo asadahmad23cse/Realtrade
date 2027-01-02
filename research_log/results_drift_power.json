@@ -5,7 +5,7 @@
   "cost": 0.0055,
   "double_slippage_cost": 0.0085,
   "design": {
-    "version": 2,
+    "version": 3,
     "universe_size": 500,
     "turnover_sessions": 126,
     "covered_companies": 30,
@@ -36,7 +36,7 @@
     ],
     "best_events_removed": 10,
     "confidence": 0.95,
-    "secondary_confidence": 0.9928571428571429,
+    "secondary_confidence": 0.99375,
     "average_ignores_moves_above": 0.25,
     "minimum_strong": 40,
     "minimum_others": 100,
@@ -46,15 +46,16 @@
     "maximum_seasons": 10,
     "close_time": "15:30",
     "same_day_base_minutes": 15,
+    "same_day_start_minutes": 15,
     "resamples": 5000
   },
   "code": {
-    "research/results_drift.py": "9a1b092fcfeb072bdce7d39b350f73f7f30371be2cc5e7f6b0ef5c70605edfdb",
+    "research/results_drift.py": "3d0d8330b7c45a9385675f605d8c7f2bf1f1cff7520b5fa4c0b4d645c32b65c2",
     "src/experiment/corporate_actions.py": "88da1626c8ed8b179e07b6869befa54e9d396c8a8743e9dc28537e3d050d95a4",
     "src/experiment/fingerprint.py": "3c18b0c38955c3f730ab1589ae41bbe07102de924cb38740965ccf1a0606f083",
     "src/experiment/journal.py": "9b7ff4a8fbda848eb6fcafcfac9362a745493304350b6b0b3c4dfd9322d3f578",
     "src/experiment/nse_calendar.py": "77c72c771ec078b1178b0628374d701da873eed03350934581fd442f82f47318",
-    "src/experiment/results_drift.py": "0a786c3c8603cd7427093cd9cbd37ad56c92aec968825937dbe1bb7403b2a318",
+    "src/experiment/results_drift.py": "31c1e8bba11d71a91c38b05352a8739e112418df5b29b9cbf35c45bb594549ed",
     "src/experiment/upstox_prices.py": "f4d680f822278d665802e054de1256e203bc61bd5b908c9297a7d35a43903469",
     "src/risk/india_charges.py": "821095ea932ffcedbab401eb75482540ea358df753f4e8914baaddf0efe9b208"
   },
@@ -313,10 +314,10 @@
         "only_first": false,
         "runs": 1000
       },
-      "stopped_after_2": 0.0,
+      "stopped_after_2": 0.001,
       "pass_at_4": 0.0,
       "fail_at_4": 0.0,
-      "insufficient_evidence": 1.0,
+      "insufficient_evidence": 0.999,
       "pass_by_8": 0.0,
       "range_holds_truth_at_4": null
     }
