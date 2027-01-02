@@ -140,7 +140,10 @@ class PortfolioTracker:
         self.equity = self.initial_capital
         for row in closed_signals:
             self._record_closed(row["pnl_pct"])
-            self._update_equity(row["pnl_pct"] * row["position_size_pct"] / 100)
+            if row.get("pnl_amount") is not None:
+                self.equity += row["pnl_amount"]
+            else:
+                self._update_equity(row["pnl_pct"] * row["position_size_pct"] / 100)
         for row in open_signals:
             self.open_positions[row["signal_id"]] = Position(
                 signal_id=row["signal_id"],
@@ -165,36 +168,52 @@ class PortfolioTracker:
         self._today_start_equity = curve[-1]
         self._last_reset_date = date.today()
 
-    def update_prices(self, price_map: dict[str, float]) -> list[dict]:
+    def mark_prices(self, price_map: dict[str, float]) -> list[dict]:
         """
-        Update current prices for all open positions.
-        Returns list of auto-close events {signal_id, outcome, pnl_pct, close_price}.
+        Update current prices and return the exits that are due, without closing anything.
 
+        A position stays open until `close_position` is called, after the broker has confirmed.
         price_map: {asset_symbol: current_price}
         """
         self._sync_day_boundary()
-        close_events = []
-        for sig_id, pos in list(self.open_positions.items()):
+        due = []
+        for sig_id, pos in self.open_positions.items():
             if pos.asset in price_map:
                 pos.current_price = price_map[pos.asset]
                 outcome = pos.should_close()
                 if outcome:
-                    trade_pnl = pos.net_pnl_pct
-                    close_events.append({
+                    due.append({
                         "signal_id": sig_id,
                         "outcome": outcome,
                         "close_price": pos.current_price,
-                        "pnl_pct": round(trade_pnl, 4),
+                        "pnl_pct": round(pos.net_pnl_pct, 4),
                     })
-                    self._record_closed(trade_pnl)
-                    self._update_equity(pos.weighted_net_pnl_pct)
-                    del self.open_positions[sig_id]
-                    logger.info(
-                        "Position closed: %s %s | outcome=%s | PnL=%.2f%%",
-                        pos.signal, pos.asset, outcome, trade_pnl,
-                    )
         self._append_equity_snapshot()
-        return close_events
+        return due
+
+    def close_position(self, event: dict) -> None:
+        """
+        Close one position. With `pnl_amount` (the broker's realised profit in rupees) equity
+        follows the broker exactly; without it, the estimated percentage is used.
+        """
+        pos = self.open_positions.pop(event["signal_id"])
+        self._record_closed(event["pnl_pct"])
+        if event.get("pnl_amount") is not None:
+            self.equity += event["pnl_amount"]
+        else:
+            self._update_equity(event["pnl_pct"] * pos.position_size_pct / 100)
+        self._append_equity_snapshot()
+        logger.info(
+            "Position closed: %s %s | outcome=%s | PnL=%.2f%%",
+            pos.signal, pos.asset, event["outcome"], event["pnl_pct"],
+        )
+
+    def update_prices(self, price_map: dict[str, float]) -> list[dict]:
+        """Mark prices and close every exit that is due. Only for use without a broker."""
+        events = self.mark_prices(price_map)
+        for event in events:
+            self.close_position(event)
+        return events
 
     def _record_closed(self, pnl_pct: float) -> None:
         self._closed_pnl_history.append(pnl_pct)

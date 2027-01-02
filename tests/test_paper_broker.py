@@ -80,6 +80,71 @@ class RunnerPaperTests(unittest.TestCase):
             second.portfolio.open_positions[signal.signal_id].position_size_pct, 4.20126, places=3
         )
 
+    def open_everywhere(self, runner) -> list[int]:
+        return [len(runner.executor.get_open_positions()), len(runner.portfolio.open_positions),
+                len(runner.store.get_open_signals())]
+
+    def problems(self, runner) -> list:
+        return runner.reconciler.reconcile_trades(
+            runner.portfolio.get_open_positions_list(), runner.executor.get_open_positions(), runner.store.get_open_signals())
+
+    def test_rejected_exit_stays_open_everywhere_then_closes_once(self) -> None:
+        runner = self.start_runner()
+        runner._execute_and_track(make_signal())
+        refusals = (
+            {"return_value": broker.OrderReceipt(status="REJECTED", error="refused")},
+            {"return_value": broker.OrderReceipt(status="PENDING")},
+            {"side_effect": ConnectionError("down")},
+        )
+        for refusal in refusals:
+            with patch.object(runner.executor, "close_position", **refusal):
+                runner._apply_price_updates({"TEST": 111.0})
+            self.assertEqual(self.open_everywhere(runner), [1, 1, 1])
+            self.assertEqual(runner.portfolio.equity, 100_000)
+            self.assertEqual(self.problems(runner), [])
+        runner._apply_price_updates({"TEST": 111.0})
+        self.assertEqual(self.open_everywhere(runner), [0, 0, 0])
+        self.assertEqual(runner.portfolio.equity, runner.executor.capital)
+        self.assertEqual(len(runner.executor.get_trade_log()), 1)
+
+    def test_rejected_exit_survives_a_restart(self) -> None:
+        first = self.start_runner()
+        first._execute_and_track(make_signal())
+        refused = broker.OrderReceipt(status="REJECTED")
+        with patch.object(first.executor, "close_position", return_value=refused):
+            first._apply_price_updates({"TEST": 94.0})
+        second = self.start_runner()
+        self.assertEqual(self.open_everywhere(second), [1, 1, 1])
+        self.assertEqual(self.problems(second), [])
+
+    def test_failed_save_is_repeated_without_a_second_exit(self) -> None:
+        runner = self.start_runner()
+        runner._execute_and_track(make_signal())
+        with patch.object(runner.store, "close_signal", side_effect=OSError("disk full")):
+            runner._apply_price_updates({"TEST": 111.0})
+        self.assertEqual(self.open_everywhere(runner), [0, 1, 1])
+        self.assertEqual(self.problems(runner)[0].details["missing"], ["broker"])
+        runner._apply_price_updates({})
+        self.assertEqual(self.open_everywhere(runner), [0, 0, 0])
+        self.assertEqual(len(runner.executor.get_trade_log()), 1)
+        self.assertEqual(runner.portfolio.equity, runner.executor.capital)
+
+    def test_money_matches_across_trades_and_restart(self) -> None:
+        runner = self.start_runner()
+        for name, price in (("A", 111.0), ("B", 94.0), ("C", 110.5)):
+            runner._execute_and_track(make_signal(asset=name))
+            runner._execute_and_track(make_signal(asset="HELD"))
+            runner._apply_price_updates({name: price})
+        self.assertEqual(self.open_everywhere(runner), [3, 3, 3])  # three trades in one stock stay separate
+        self.assertEqual(self.problems(runner), [])
+        self.assertAlmostEqual(runner.executor.get_equity(), runner.portfolio.equity, places=6)
+        saved = sum(row["pnl_amount"] for row in runner.store.get_closed_signals())
+        self.assertAlmostEqual(100_000 + saved, runner.portfolio.equity, places=6)
+        again = self.start_runner()
+        self.assertAlmostEqual(again.portfolio.equity, runner.portfolio.equity, places=6)
+        self.assertAlmostEqual(again.executor.capital, runner.executor.capital, places=2)
+        self.assertEqual(self.problems(again), [])
+
     def test_simulated_fills_never_change_the_cost_estimate(self) -> None:
         runner = self.start_runner()
         runner.cfg["execution"]["eta_calibration_min_samples"] = 2

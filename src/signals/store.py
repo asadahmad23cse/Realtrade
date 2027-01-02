@@ -205,6 +205,7 @@ class SignalStore:
                 ("cs_alpha_score",                    "REAL DEFAULT 0"),
                 ("execution_price",                   "REAL DEFAULT 0"),
                 ("implementation_shortfall_pct",      "REAL DEFAULT 0"),
+                ("pnl_amount",                        "REAL"),
             ]
             for col_name, col_def in new_cols:
                 try:
@@ -247,11 +248,12 @@ class SignalStore:
         outcome: str,     # 'WIN' | 'LOSS' | 'PARTIAL'
         close_price: float,
         pnl_pct: float,
+        pnl_amount: float | None = None,  # realised profit in rupees, when a broker reported it
     ) -> None:
         """Mark a signal as closed with its outcome."""
         sql = text("""
             UPDATE signals
-            SET outcome = :outcome, close_price = :close_price, pnl_pct = :pnl_pct
+            SET outcome = :outcome, close_price = :close_price, pnl_pct = :pnl_pct, pnl_amount = :pnl_amount
             WHERE signal_id = :signal_id
         """)
         with self.engine.connect() as conn:
@@ -260,6 +262,7 @@ class SignalStore:
                 "outcome": outcome,
                 "close_price": close_price,
                 "pnl_pct": pnl_pct,
+                "pnl_amount": pnl_amount,
             })
             conn.commit()
 

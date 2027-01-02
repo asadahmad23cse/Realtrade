@@ -201,6 +201,7 @@ class LiveRunner:
         # Price history for correlation filter {asset: pd.Series of daily closes}
         self._price_history: dict[str, pd.Series] = {}
         self._impact_observations: list[dict] = []
+        self._unsaved_exits: dict[str, dict] = {}  # closed at the broker, not yet in the database
         self._restore_state()
         self._intraday_cycles = 0
 
@@ -232,16 +233,35 @@ class LiveRunner:
 
     def _apply_price_updates(self, price_map: dict[str, float]) -> None:
         """Mark positions to market and close stop/target hits everywhere."""
-        for evt in self.portfolio.update_prices(price_map):
+        due = {evt["signal_id"]: evt for evt in self.portfolio.mark_prices(price_map)}
+        for signal_id in list({**self._unsaved_exits, **due}):
+            try:
+                if signal_id not in self._unsaved_exits:
+                    evt = self._close_at_broker(due[signal_id])
+                    if evt is None:
+                        continue  # still open everywhere; tried again on the next price
+                    self._unsaved_exits[signal_id] = evt
+                # The broker has closed it. If saving fails, only the saving is repeated.
+                self.store.close_signal(**self._unsaved_exits[signal_id])
+                self.portfolio.close_position(self._unsaved_exits.pop(signal_id))
+            except Exception as exc:
+                logger.exception("Exit of %s was not completed: %s", signal_id, exc)
+        if due or self._unsaved_exits:
+            self._reconcile_positions("post_exit")
+
+    def _close_at_broker(self, evt: dict) -> dict | None:
+        """Ask the broker to close. Returns the confirmed exit, or None if the position is still open."""
+        try:
             receipt = self.executor.close_position(evt["signal_id"], evt["close_price"])
-            if receipt.status != "FILLED":
-                self._log_health(
-                    "execution",
-                    "CRITICAL",
-                    f"Broker did not close {evt['signal_id']}: {receipt.status} {receipt.error}",
-                    evt,
-                )
-            self.store.close_signal(**evt)
+            problem = "" if receipt.status == "FILLED" else f"{receipt.status} {receipt.error}"
+        except Exception as exc:
+            problem = f"error: {exc}"
+        if problem:
+            self._log_health("execution", "CRITICAL", f"Broker did not close {evt['signal_id']}: {problem}", evt)
+            return None
+        if receipt.pnl_amount is None:
+            return evt
+        return {**evt, "close_price": receipt.fill_price, "pnl_pct": receipt.pnl_pct, "pnl_amount": receipt.pnl_amount}
 
     def set_broadcast(self, fn) -> None:
         """Inject a WebSocket broadcast function from the dashboard."""
@@ -370,7 +390,10 @@ class LiveRunner:
         try:
             internal = self.portfolio.get_open_positions_list()
             broker_positions = self.executor.get_open_positions()
-            for result in self.reconciler.reconcile_positions(internal, broker_positions):
+            results = self.reconciler.reconcile_positions(internal, broker_positions)
+            if isinstance(self.executor, PaperTrader):
+                results += self.reconciler.reconcile_trades(internal, broker_positions, self.store.get_open_signals())
+            for result in results:
                 result.scope = scope
                 self._save_reconciliation(result)
         except Exception as exc:

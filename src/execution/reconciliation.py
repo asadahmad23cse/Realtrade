@@ -97,6 +97,35 @@ class FillReconciler:
             )
         return results
 
+    def reconcile_trades(
+        self, portfolio: list[dict], broker: list[dict], database: list[dict]
+    ) -> list[ReconciliationResult]:
+        """Every trade must be open in all three places, with the same quantity at the broker and in the database."""
+        places = {
+            "portfolio": {p["signal_id"]: p for p in portfolio},
+            "broker": {p["signal_id"]: p for p in broker},
+            "database": {p["signal_id"]: p for p in database},
+        }
+        results = []
+        for signal_id in sorted(set().union(*places.values())):
+            missing = [name for name, rows in places.items() if signal_id not in rows]
+            quantities = [places[name].get(signal_id, {}).get("quantity") for name in ("broker", "database")]
+            if not missing and quantities[0] == quantities[1]:
+                continue
+            found = next(rows[signal_id] for rows in places.values() if signal_id in rows)
+            problem = f"missing from {', '.join(missing)}" if missing else f"quantity differs: {quantities}"
+            results.append(
+                ReconciliationResult(
+                    scope="trade_reconciliation",
+                    asset=found.get("asset", ""),
+                    status="TRADE_MISMATCH",
+                    severity="CRITICAL",
+                    message=f"Trade {signal_id} {problem}",
+                    details={"signal_id": signal_id, "missing": missing, "quantities": quantities},
+                )
+            )
+        return results
+
     def reconcile_positions(
         self,
         internal_positions: list[dict],

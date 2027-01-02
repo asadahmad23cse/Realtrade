@@ -77,6 +77,8 @@ class OrderReceipt:
     position_size_pct: float = 0.0   # share of equity actually invested
     cost_pct: float = 0.0            # expected one-way cost at this size, percent
     charges: dict = field(default_factory=dict)  # rupees, by item
+    pnl_pct: float | None = None     # on closing, after charges and slippage
+    pnl_amount: float | None = None  # the same in rupees
 
     def to_dict(self) -> dict:
         return {
@@ -95,6 +97,8 @@ class OrderReceipt:
             "position_size_pct": self.position_size_pct,
             "cost_pct": self.cost_pct,
             "charges": self.charges,
+            "pnl_pct": self.pnl_pct,
+            "pnl_amount": self.pnl_amount,
         }
 
 
@@ -265,6 +269,8 @@ class PaperTrader(BrokerBase):
             broker="paper",
             quantity=pos["quantity"],
             charges=charges.to_dict(),
+            pnl_pct=round(pnl_pct, 4),
+            pnl_amount=pnl_amount,
         )
 
     def restore(self, open_signals: list[dict], equity: float) -> None:
