@@ -80,7 +80,7 @@ class PageTests(StoppingTests):
         for page in Path(api.STATIC_DIR).glob("*.html"):
             self.assertIn('href="/experiment"', page.read_text(encoding="utf-8"), page.name)
         routes = {r.path: r.methods for r in api.app.routes if "experiment" in r.path}
-        self.assertEqual(routes, {"/experiment": {"GET"}, "/api/experiment": {"GET"}})
+        self.assertEqual(routes, {"/experiment": {"GET"}, "/api/experiment": {"GET"}, "/api/terminal/experiment": {"GET"}})
 
 
 for name in [n for n in dir(StoppingTests) if n.startswith("test_")]:

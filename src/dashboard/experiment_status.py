@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from research import results_drift as app
@@ -67,15 +67,18 @@ def season_counts(journal: Journal, now: datetime) -> list[dict]:
     """Counts only. Nothing here hints at how any trade did."""
     undecided, unsettled = app.waiting(journal)
     decisions, outcomes, closed = journal.read("decision"), app.resolved_outcomes(journal), journal.read("season")
-    events, rows = journal.read("event"), []
+    events, scores, rows = journal.read("event"), journal.read("score"), []
     for season, universe in sorted(journal.read("universe").items()):
         mine = {k: d for k, d in decisions.items() if d["season"] == season}
+        strong = [d for d in mine.values() if d.get("strong", False)]
         companies, recorded = len(universe["companies"]), sum(e["period"] == season for e in events.values())
         ended = closed.get(season)
         rows.append({
             "season": season, "companies": companies, "recorded": recorded,
             "needed": -int(-DESIGN["minimum_reported_share"] * companies // 1),
-            "strong": sum(d.get("strong", False) for d in mine.values()),
+            "strong": len(strong), "others": sum(d["status"] == "ok" for d in mine.values()) - len(strong),
+            "strong_weeks": len({date.fromisoformat(d["session"]).isocalendar()[:2] for d in strong}),
+            "scored": sum(k in scores for k, e in events.items() if e["period"] == season),
             "late": sum(d["status"] == "late" for d in mine.values()),
             "no_data": sum(d["status"] in ("no_price", "unclear_action") for d in mine.values()),
             "waiting": sum(e["period"] == season for e in undecided.values()) + sum(d["season"] == season for d in unsettled.values()),

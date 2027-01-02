@@ -346,6 +346,8 @@ Reduces end-to-end signal latency by processing assets concurrently:
 
 Access at **http://127.0.0.1:8000** after `--mode live` or `--mode dashboard`.
 
+The first page is the TradeVex terminal, described in [docs/terminal.md](docs/terminal.md). The earlier pages start at `/classic`.
+
 **API Endpoints** (17 routes):
 
 | Endpoint | Description |

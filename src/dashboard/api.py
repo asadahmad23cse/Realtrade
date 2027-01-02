@@ -3,7 +3,7 @@ Layer 10 — FastAPI Dashboard + WebSocket.
 
 Binds to 127.0.0.1 (localhost only).
 WebSocket at /ws broadcasts new signals in real-time.
-6 pages: Live Signals, Portfolio, History, Factor Analysis, Regime Monitor, Results Experiment.
+"/" is the TradeVex terminal (src/dashboard/terminal). The earlier pages remain, starting at /classic.
 """
 
 import asyncio
@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Union
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect  # type: ignore[import]
 from fastapi.responses import HTMLResponse  # type: ignore[import]
 from fastapi.staticfiles import StaticFiles  # type: ignore[import]
+from src.dashboard.terminal import routes as terminal_routes
 from starlette.middleware.base import BaseHTTPMiddleware  # type: ignore[import]
 
 try:
@@ -29,6 +30,7 @@ logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).parent / "static"
 
 app = FastAPI(title="QuantTrader Dashboard", docs_url=None, redoc_url=None)
+app.include_router(terminal_routes.router)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 # Global state injected at startup
@@ -44,6 +46,8 @@ def init_dashboard(store, portfolio, config: dict | None = None) -> None:  # typ
     _store = store
     _portfolio = portfolio
     _dashboard_cfg = config or {}
+    terminal_routes.terminal.connect(store, portfolio, _dashboard_cfg)
+    terminal_routes.warm()
 
 
 def _auth_config() -> dict:
@@ -193,6 +197,8 @@ def get_chart_data(ticker: str = "RELIANCE.NS", interval: str = "5m", period: st
         # Handle MultiIndex columns from yfinance
         if hasattr(df.columns, 'levels'):
             df.columns = df.columns.get_level_values(0)
+        # Yahoo often sends the newest day without a close. One NaN made the whole answer fail and left the chart blank.
+        df = df.dropna(subset=["Open", "High", "Low", "Close"])
 
         records = []
         for idx, row in df.iterrows():
@@ -665,6 +671,11 @@ def _read_html(name: str) -> str:
 
 @app.get("/", response_class=HTMLResponse)
 def index():
+    return terminal_routes.page()
+
+
+@app.get("/classic", response_class=HTMLResponse)
+def classic():
     return _read_html("index.html")
 
 

@@ -1,0 +1,57 @@
+# TradeVex terminal
+
+Start it from this folder, then open http://127.0.0.1:8000
+
+```powershell
+.venv\Scripts\python.exe main.py --mode dashboard
+```
+
+Port 8000 can serve only one app. If another one (such as Alpha-Forge) already runs there, stop it first with Ctrl+C in its window. The first page waits about 15 seconds after a start, while the NSE files are read.
+
+## What was wrong before
+
+| Seen | Cause | Now |
+|---|---|---|
+| The portal didn't show this project's changes | Port 8000 was serving Alpha-Forge, a different folder (`trade/trade/Alpha-Forge`) | The title says TradeVex |
+| Blank chart | Yahoo often sends the newest day without a close. That one missing number made the whole answer fail (HTTP 500), and the page said nothing | Unfinished bars are dropped. A failure shows its reason and a button |
+| Signal "offline" | `/api/btc/signal` didn't answer within 25 seconds | The terminal doesn't use it |
+| Terminals disagree | Bitcoin came from Binance, shares from Yahoo, and each app keeps its own paper account | One service, and every price shows its source and day |
+| "HOLD, 50% confidence" | The old signal address invents this when data is missing | No signal or confidence is shown, because no rule passed testing |
+| Dead symbols | Zomato, Tata Motors, McDowell's and LTIMindtree changed symbol or stopped trading under it | Symbols come from the newest NSE file |
+
+The old pages are kept at `/classic`.
+
+## Where each number comes from
+
+| Source | Used for | Limits |
+|---|---|---|
+| Saved NSE daily files | Scanner, daily and weekly charts, breadth, dividends and splits | No automatic updates until NSE gives written permission |
+| Yahoo Finance | Indices, intraday charts, quarterly figures | Unofficial and delayed. Never used by the experiment |
+| Paper account | Positions, risk | No rule has passed, so there are no trades |
+| Experiment journal | Experiment page, journal | Opened read-only |
+
+Freshness is worked out from the newest price's own date, never from the connection. The word "live" is never used, because no licensed real-time feed is connected.
+
+## Rules the code keeps
+
+- Every address under `/api/terminal/` only reads. No page can trade, register, or change a limit.
+- Before a decision point the server withholds returns, reactions, strong or ordinary groups by company, and Claude's scores. A test gives the experiment large gains, then large losses, and checks that the answers it compares are identical.
+- Unknown is shown as "–", not zero.
+- The browser may load files only from this computer. There is no outside script.
+- Copied prompts contain no market prices.
+
+## Choices that differ from the request
+
+- **No buy, sell or confidence figures.** 109 trials failed, so any such number would be false.
+- **No sector exposure or sector filter for shares.** There is no licensed list of sectors. Yahoo's sector indices are shown instead.
+- **No calendar of results dates.** It needs an allowed source.
+- **Own chart instead of a library.** It has candles, line, volume, averages, zoom and a Nifty 500 comparison, but no drawing tools.
+- **Bitcoin stays out of the menu.** Its code and old pages remain.
+
+## Missing behind the pages
+
+Rupee cash balance and settlement, manual paper orders, stored partial fills, daily account values against Nifty 500, and alerts outside the browser.
+
+## Code
+
+`src/dashboard/terminal/` holds `clock.py` (hours, freshness), `nse.py`, `yahoo.py`, `service.py` (what each page shows) and `routes.py`. The pages are in `src/dashboard/static/terminal/`, with no build step. Tests: `python -m unittest tests.test_terminal`.
