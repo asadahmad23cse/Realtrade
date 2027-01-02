@@ -25,8 +25,33 @@ Users report these, without an answer from Upstox yet. Each could affect the exp
 | Report | Why it matters | How it is handled |
 |---|---|---|
 | The newest daily candle sometimes arrives [a session late](https://community.upstox.com/t/historical-candle-v3-daily-candle-arrives-one-session-late-for-some-instruments/19757) for some shares | The morning run needs yesterday's close | Three of the named shares are now in the sample. Repeat the check on three mornings |
-| A few large dividends seem to be subtracted from older prices | The experiment adds dividends itself, so they could count twice | **Open.** Settle before registering |
+| A few large dividends seem to be subtracted from older prices | The experiment adds dividends itself, so they could count twice | The new dividend checks settle this. **Not run on Upstox yet.** See below |
 | Candles stamped 15:30 and 15:35 since 7 December 2026 | They may be closing-auction trades | The rules use 09:15 to 15:30 only. The check prints how many extra bars it saw |
+
+## Are dividends counted twice?
+
+The experiment adds each dividend to a trade's return. That is right only if Upstox leaves dividends inside older prices.
+
+**The test.** NSE's own closing prices are never adjusted, and files up to 31 December 2026 are already on this computer. For ten shares, including all those named in the reports, the check compares five sessions on each side of every dividend since 2022. If Upstox's older prices are lower than NSE's by exactly the dividend, it was taken out. Splits are allowed for first. Nothing is downloaded from NSE.
+
+**How far it was tested.** On NSE's real prices, with an invented Upstox answer:
+
+| Invented answer | Result |
+|---|---|
+| Dividends left in, with or without split adjustment | PASS: 112 kept, 1 unclear (too recent to judge) |
+| All dividends subtracted | FAIL, and none wrongly called kept |
+| All dividends removed as a percentage | FAIL |
+| Only dividends of ₹9 or more subtracted | FAIL, and they are named |
+
+**How much it could matter.** Among the 500 most traded shares in 2024-2026, 7.9% of 20-session periods contain a dividend, with a median of 0.4% of the price and more than 2.2% in one of twenty. Averaged over all periods it is 0.07%, and up to 0.15% in August. So the average error would be small next to the 0.5% trading cost, but single trades could be wrong by several percent.
+
+**What to do with the answer:**
+
+- **PASS:** adding dividends is right. Repeat once after a month, because Upstox may adjust later.
+- **FAIL:** don't register. Either Upstox confirms how to get unadjusted prices, or the rules change in a new version with its own review.
+- **REVIEW:** send the listed shares and dates to Upstox and ask how each was handled.
+
+**Also corrected.** Our reader of NSE's bulletins missed dividends written as "DV" and the second of two amounts, such as "RS 75 & 25" (41 lines since 2012). Another 1.9 thousand lines, mostly before 2023, mention a dividend without a readable amount; the check marks these for a person instead of assuming zero. The earlier share selection studies used the old reader and were not run again. Their verdicts were failures, and the missed dividends are a small part of all returns.
 
 ## Steps
 
@@ -36,6 +61,7 @@ Users report these, without an answer from Upstox yet. Each could affect the exp
 4. Between 08:00 and 09:10 on a trading day, run `python research/upstox_check.py --connect`. That is when the real daily command will run, so it also shows whether yesterday's prices have arrived by then.
 5. Do the publication-time check below by hand.
 6. Share the printed summary. It contains dates and counts only.
+7. Run it again on two more trading mornings, to see whether yesterday's prices always arrive in time.
 
 ## What is checked
 
@@ -46,6 +72,8 @@ Users report these, without an answer from Upstox yet. Each could affect the exp
 | Daily candles | 253 or more sessions, none missing, yesterday included |
 | Corporate actions | Dividends, bonuses and splits are readable; compare two with the company's notices |
 | Split handling | Prices are always adjusted or always raw, not a mixture |
+| Dividend records | Every dividend NSE published is also at Upstox, with the same date and amount |
+| Dividend handling | No dividend was taken out of older prices |
 | Minute candles | Passes the same completeness rules as the same-day test, and goes back to January 2022 |
 | Index minutes | Nifty 500 complete for a full session and not frozen |
 | Holidays | Same dates as our calendar. 29 October 2027 may show as special hours, which is expected |

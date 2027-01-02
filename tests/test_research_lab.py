@@ -161,7 +161,7 @@ class DataTests(unittest.TestCase):
         for text, factor, cash in (
             ("BONUS 1:3", 0.75, 0), ("BON 1:1/SPLIT RS.10TORS.2", 0.1, 0), ("FVSPLT FRM RS 10 TO RE 1", 0.1, 0),
             ("AGM/ DIV - RS 6 PER SHARE", 1, 6), ("RIGHTS 22:63@PRMRS3.60/-", 1, 0), ("INTERIM DIVIDEND", 1, 0),
-            ("FVSPLTFRM100TO1", 0.01, 0), ("BONUS1:1/FV SPL-RS10TORS5", 0.25, 0), ("SPL DIV RS 500 PER SHARE", 1, 500), ("FV SPLT FRM RS 418.18 TO", 1, 0), ("SCH AGMT-BONUS NCRPS46:1", 1, 0),
+            ("FVSPLTFRM100TO1", 0.01, 0), ("BONUS1:1/FV SPL-RS10TORS5", 0.25, 0), ("SPL DIV RS 500 PER SHARE", 1, 500), ("INTDV/SPDV - RS 75 & 25", 1, 100), ("AGM/DIV&SPLDV-RS1.5 & 1", 1, 2.5), ("DVR SCHEME RS 5", 1, 0), ("FV SPLT FRM RS 418.18 TO", 1, 0), ("SCH AGMT-BONUS NCRPS46:1", 1, 0),
         ):
             got = parse_purpose(text)
             self.assertAlmostEqual(got["bonus"] * got["split"], factor, msg=text)

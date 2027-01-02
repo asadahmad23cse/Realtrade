@@ -25,6 +25,8 @@ from src.data.nse_history import require_permission
 URL = "https://nsearchives.nseindia.com/archives/equities/bhavcopy/pr/PR{:%d%m%y}.zip"
 CACHE = Path("data/research/nse_actions")
 _NUM = r"(\d+(?:\.\d+)?)"
+_AMOUNT = r"\d+(?:\.\d+)?"
+_DIVIDEND = r"DIV|DV(?!R)"  # a DVR is a class of share
 
 
 _SPLIT = r"SPLI?T|FV\s*SPL(?!\s*DIV)|SUB-?DIV|CONSOL"
@@ -54,9 +56,11 @@ def parse_purpose(text: str) -> dict[str, float]:
         else:
             unclear = True
     cash = 0.0
-    if "DIV" in t:
-        for amount in re.findall(rf"R[SE]\.?\s*{_NUM}", t[t.index("DIV"): marker.start() if marker and marker.start() > t.index("DIV") else None]):
-            cash += float(amount)
+    word = re.search(_DIVIDEND, t)
+    if word:
+        stated = t[word.start(): marker.start() if marker and marker.start() > word.start() else None]
+        for amounts in re.findall(rf"R[SE]\.?\s*({_AMOUNT}(?:\s*[&+]\s*{_AMOUNT})*)", stated):  # "RS 75 & 25" is two dividends
+            cash += sum(map(float, re.findall(_AMOUNT, amounts)))
     scheme = bool(re.search(r"DEMERG|ARRANG|SPIN", t))
     return {"bonus": bonus, "split": split, "dividend": cash, "scheme": float(scheme), "unclear": float(unclear)}
 
