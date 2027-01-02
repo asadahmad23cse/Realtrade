@@ -111,6 +111,15 @@ class PriceTests(TerminalCase):
         self.assertTrue(kept["old_answer"] and kept["candles"])
         self.assertEqual(yahoo.candles("BBB", "5m"), {"error": "no connection"})
 
+    def test_yahoo_is_missing_only_after_it_was_asked(self) -> None:
+        def state() -> tuple:
+            source = next(s for s in self.terminal.sources() if s["id"] == "yahoo")
+            return source["state"], source["label"]
+        self.assertEqual(state(), ("off", "Not loaded yet"))
+        self.terminal.yahoo = Yahoo(download=lambda *a, **k: pd.DataFrame())
+        self.assertTrue(self.terminal.indices()["error"])
+        self.assertEqual(state(), ("unavailable", "Unavailable"))
+
     def test_old_chart_address_survives_a_missing_close(self) -> None:
         with patch("yfinance.download", lambda *a, **k: bars([10.0, math.nan])):
             answer = TestClient(api.app).get("/api/chart-data?ticker=AAA.NS&interval=5m")

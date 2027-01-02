@@ -82,6 +82,9 @@ class Terminal:
     def sources(self) -> list[dict]:
         now, yahoo = self.now(), self.yahoo
         prices = yahoo._kept.get(("indices",), (0, {}))[1].get("values", {})
+        # Nobody has asked Yahoo yet: that isn't missing data. Once asked, an empty answer is.
+        asked = ("indices",) in yahoo._kept
+        yahoo_state = clock.freshness(newest(prices), now, moving=True) if asked else {"state": "off", "label": "Not loaded yet", "behind": None}
         day = self.nse.newest()
         has_files = bool(self.nse._files())
         nse_state = clock.freshness(day, now) if day else {"state": "loading" if has_files else "unavailable", "label": "Loading" if has_files else "No files", "behind": None}
@@ -89,7 +92,7 @@ class Terminal:
         return [
             {"id": "nse", "name": "NSE daily files", "use": "Scanner, daily charts, breadth, corporate actions", **nse_state, "date": day.isoformat() if day else None,
              "note": "Saved files. Automatic updates are off: NSE's terms need written permission first."},
-            {"id": "yahoo", "name": "Yahoo Finance", "use": "Indices, intraday charts, company profiles", **clock.freshness(newest(prices), now, moving=True),
+            {"id": "yahoo", "name": "Yahoo Finance", "use": "Indices, intraday charts, company profiles", **yahoo_state,
              "date": newest(prices).isoformat() if prices else None, "last_success": yahoo.last_success.isoformat(timespec="seconds") if yahoo.last_success else None,
              "error": yahoo.last_error, "note": "Unofficial and delayed. Never used by the experiment."},
             {"id": "upstox", "name": "Upstox", "use": "The experiment's prices and corporate actions", "state": "off" if not found else "checked",
