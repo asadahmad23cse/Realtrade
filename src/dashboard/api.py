@@ -3,7 +3,7 @@ Layer 10 — FastAPI Dashboard + WebSocket.
 
 Binds to 127.0.0.1 (localhost only).
 WebSocket at /ws broadcasts new signals in real-time.
-5 pages: Live Signals, Portfolio, History, Factor Analysis, Regime Monitor.
+6 pages: Live Signals, Portfolio, History, Factor Analysis, Regime Monitor, Results Experiment.
 """
 
 import asyncio
@@ -686,3 +686,16 @@ def factors_page():
 @app.get("/regime", response_class=HTMLResponse)
 def regime_page():
     return _read_html("regime.html")
+
+
+@app.get("/experiment", response_class=HTMLResponse)
+def experiment_page():
+    return _read_html("experiment.html")
+
+
+@app.get("/api/experiment")
+def get_experiment():
+    """Progress of the results experiment. Read-only: it never writes to the experiment's journal."""
+    from src.dashboard.experiment_status import status
+
+    return status()

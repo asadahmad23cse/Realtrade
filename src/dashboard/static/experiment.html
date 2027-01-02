@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>QuantTrader — Results Experiment</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #0d1117; color: #e6edf3; font-family: 'Consolas', monospace; }
+  nav { background: #161b22; padding: 12px 24px; display: flex; flex-wrap: wrap; gap: 12px 24px; border-bottom: 1px solid #30363d; }
+  nav a { color: #58a6ff; text-decoration: none; font-size: 14px; }
+  nav a.active { color: #f0f6fc; border-bottom: 2px solid #58a6ff; padding-bottom: 2px; }
+  .page { padding: 24px; max-width: 1200px; }
+  h1 { font-size: 20px; color: #f0f6fc; margin-bottom: 8px; }
+  h2 { font-size: 15px; color: #f0f6fc; margin-bottom: 12px; }
+  .info, .note { color: #9aa4af; font-size: 13px; line-height: 1.6; }
+  .info { margin-bottom: 20px; max-width: 75ch; }
+  .note { margin-top: 10px; }
+  section { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 20px; margin-bottom: 20px; }
+  .state { font-size: 22px; font-weight: bold; margin-bottom: 6px; }
+  .good { color: #3fb950; } .bad { color: #f85149; } .wait { color: #d29922; } .blue { color: #58a6ff; }
+  ul { list-style: none; }
+  .items li { display: grid; grid-template-columns: 110px 1fr; gap: 4px 12px; padding: 9px 0; border-top: 1px solid #21262d; font-size: 13px; }
+  .items li:first-child { border-top: 0; }
+  .items .note { margin-top: 2px; }
+  .scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: right; padding: 8px 10px; border-top: 1px solid #21262d; white-space: nowrap; }
+  th { color: #9aa4af; font-weight: normal; border-top: 0; }
+  th:first-child, td:first-child, th:last-child, td:last-child { text-align: left; }
+  td:last-child { white-space: normal; min-width: 180px; }
+</style>
+</head>
+<body>
+<nav>
+  <a href="/">Live Signals</a>
+  <a href="/portfolio">Portfolio</a>
+  <a href="/history">Signal History</a>
+  <a href="/factors">Factor Analysis</a>
+  <a href="/regime">Regime Monitor</a>
+  <a href="/experiment" class="active" aria-current="page">Results Experiment</a>
+</nav>
+<main class="page">
+  <h1>Results Experiment</h1>
+  <p class="info">Do shares that jump on quarterly results keep doing better for the next 20 sessions? This is a paper test. This page is view-only: it can't trade, register or change anything.</p>
+  <section aria-live="polite"><div id="state" class="state">Loading…</div><div id="message" class="info" style="margin:0"></div></section>
+  <section id="decisions-box" hidden><h2>Decisions</h2><ul id="decisions" class="items"></ul><p id="next" class="note"></p></section>
+  <section id="seasons-box" hidden>
+    <h2>Seasons</h2>
+    <div class="scroll"><table>
+      <thead><tr><th>Quarter</th><th>Recorded</th><th>Needed</th><th>Strong</th><th>Waiting</th><th>Late</th><th>No data</th><th>Status</th></tr></thead>
+      <tbody id="seasons"></tbody>
+    </table></div>
+    <p class="note">Counts only. Returns stay hidden until a decision point, so nobody can react to a lucky start.</p>
+  </section>
+  <section id="review-box" hidden><h2>Needs your review</h2><ul id="review" class="items"></ul><p class="note">Check the exchange notice, then use the <b>resolve</b> command in the daily guide.</p></section>
+  <section id="amend-box" hidden><h2>Code corrections since registration</h2><ul id="amendments" class="items"></ul></section>
+  <section><h2>Readiness</h2><ul id="readiness" class="items"></ul></section>
+  <p id="updated" class="note"></p>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const WORDS = {done: ['Done', 'good'], todo: ['To do', 'wait'], problem: ['Problem', 'bad'], you: ['You check', 'blue']};
+const STATES = {'not registered': ['Not registered', 'wait'], running: ['Running on paper', 'good'], ended: ['Ended', 'blue'], problem: ['Problem', 'bad']};
+const percent = x => (x >= 0 ? '+' : '') + (100 * x).toFixed(1) + '%';
+const when = t => new Date(t).toLocaleString('en-IN', {dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Kolkata'}) + ' IST';
+const capital = s => s.charAt(0).toUpperCase() + s.slice(1);
+
+function put(tag, text, style) {  // textContent, so imported names can never run as code
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (style) node.className = style;
+  return node;
+}
+function line(label, style, text, detail) {
+  const row = document.createElement('li'), body = document.createElement('div');
+  body.append(put('div', text));
+  if (detail) body.append(put('div', detail, 'note'));
+  row.append(put('span', label, style), body);
+  return row;
+}
+function show(data) {
+  const [title, style] = STATES[data.state];
+  $('state').textContent = title; $('state').className = 'state ' + style;
+  $('message').textContent = data.message + (data.registered_at ? ' Registered ' + when(data.registered_at) + '.' : '');
+
+  const decisions = data.decisions.map(d => line(d.checkpoint === 'maximum' ? 'Limit' : d.checkpoint + ' seasons', 'blue', capital(d.decision), when(d.recorded_at)));
+  if (data.result) decisions.push(line('Advantage', 'blue', percent(data.result.advantage) + ' after costs',
+    `95% range ${percent(data.result.low)} to ${percent(data.result.high)}, from ${data.result.events} trades. Paper results, not a promise of profit.`));
+  $('decisions').replaceChildren(...decisions);
+  $('next').textContent = data.next_decision ? `Next decision after ${data.next_decision.after} counted seasons. Counted so far: ${data.next_decision.counted}.` : '';
+  $('decisions-box').hidden = !decisions.length && !data.next_decision;
+
+  $('seasons').replaceChildren(...data.seasons.map(s => {
+    const row = document.createElement('tr');
+    row.append(...[s.season, `${s.recorded} of ${s.companies}`, s.needed, s.strong, s.waiting, s.late, s.no_data,
+      capital(s.state) + (s.reasons.length ? ': ' + s.reasons.join('; ') : '')].map(x => put('td', x)));
+    return row;
+  }));
+  $('seasons-box').hidden = !data.seasons.length;
+  const review = data.seasons.flatMap(s => s.needs_review);
+  $('review').replaceChildren(...review.map(key => line('Check', 'wait', key.split('|')[1], 'Quarter ending ' + key.split('|')[0])));
+  $('review-box').hidden = !review.length;
+  $('amendments').replaceChildren(...data.amendments.map((reason, i) => line('Change ' + (i + 1), 'wait', reason)));
+  $('amend-box').hidden = !data.amendments.length;
+  $('readiness').replaceChildren(...data.readiness.map(r => line(...WORDS[r.status], r.item, r.detail)));
+  $('updated').textContent = 'Updated ' + when(data.checked_at) + '. Refreshes every minute.';
+}
+async function load() {
+  try {
+    const answer = await fetch('/api/experiment' + location.search);
+    if (!answer.ok) throw new Error('status ' + answer.status);
+    show(await answer.json());
+  } catch (error) {
+    $('state').textContent = 'Could not load'; $('state').className = 'state bad';
+    $('message').textContent = `The portal did not answer (${error.message}). Anything below may be out of date.`;
+  }
+}
+load();
+setInterval(load, 60000);
+</script>
+</body>
+</html>
