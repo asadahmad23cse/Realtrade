@@ -38,20 +38,38 @@ The experiment adds each dividend to a trade's return. That is right only if Ups
 
 | Invented answer | Result |
 |---|---|
-| Dividends left in, with or without split adjustment | PASS: 112 kept, 1 unclear (too recent to judge) |
-| All dividends subtracted | FAIL, and none wrongly called kept |
-| All dividends removed as a percentage | FAIL |
+| Dividends left in, with or without split adjustment | REVIEW: 112 of 113 verified. IOC 30 December 2026 is too recent |
+| All dividends subtracted, or removed as a percentage | FAIL |
 | Only dividends of ₹9 or more subtracted | FAIL, and they are named |
+
+**What counts as verified.** Both dividend checks use the same rule. It was written before any Upstox answer was seen.
+
+| Result | When |
+|---|---|
+| PASS, "VERIFIED" | Every dividend NSE published for the ten shares since 31 January 2022 is verified. Nothing is missing, unresolved or left out |
+| REVIEW, "PARTIAL" | Nothing is proven wrong, but something wasn't verified. Each missing or unresolved dividend is named with its reason |
+| FAIL | A dividend was taken out of older prices, or is missing after Upstox's first record for that share, or a share has none at all |
+
+Also never a PASS: a share missing at Upstox or in the NSE files, NSE files older than 30 days, or a missing year. Earlier versions passed when only the newest dividend was supplied, and when some dividends couldn't be judged. A review found both.
+
+**Two exceptions are known now, so the best result to expect is REVIEW:**
+
+| Dividend | Why | How a person settles it |
+|---|---|---|
+| IOC, 30 December 2026 (handling) | The saved NSE files end a day later; five sessions are needed | Accept if all others are kept |
+| ITC, 30 May 2023 (records) | NSE's line says "DIV- 6.75 SPLDV- 2.75", which the reader can't add up | Accept if Upstox shows ₹9.50 in total |
+
+Accept nothing else without finding the cause first. Write down who accepted it and why before registering.
 
 **How much it could matter.** Among the 500 most traded shares in 2024-2026, 7.9% of 20-session periods contain a dividend, with a median of 0.4% of the price and more than 2.2% in one of twenty. Averaged over all periods it is 0.07%, and up to 0.15% in August. So the average error would be small next to the 0.5% trading cost, but single trades could be wrong by several percent.
 
 **What to do with the answer:**
 
-- **PASS:** adding dividends is right. Repeat once after a month, because Upstox may adjust later.
+- **PASS, or REVIEW with only the two exceptions above:** adding dividends is right. Repeat once after a month, because Upstox may adjust later.
 - **FAIL:** don't register. Either Upstox confirms how to get unadjusted prices, or the rules change in a new version with its own review.
-- **REVIEW:** send the listed shares and dates to Upstox and ask how each was handled.
+- **REVIEW with anything else:** don't register yet. Send the listed shares and dates to Upstox and ask how each was handled.
 
-**Also corrected.** Our reader of NSE's bulletins missed dividends written as "DV" and the second of two amounts, such as "RS 75 & 25" (41 lines since 2012). Another 1.9 thousand lines, mostly before 2023, mention a dividend without a readable amount; the check marks these for a person instead of assuming zero. The earlier share selection studies used the old reader and were not run again. Their verdicts were failures, and the missed dividends are a small part of all returns.
+**Also corrected.** Our reader of NSE's bulletins missed dividends written as "DV" and the second of two amounts, such as "RS 75 & 25" (41 lines since 2012). Another 1.9 thousand lines, mostly before 2023, mention a dividend without a readable amount; the records check marks these for a person instead of assuming zero. The earlier share selection studies used the old reader and were not run again. Their verdicts were failures, and the missed dividends are a small part of all returns.
 
 ## Steps
 
@@ -74,7 +92,7 @@ The experiment adds each dividend to a trade's return. That is right only if Ups
 | Split handling | Prices are always adjusted or always raw, not a mixture |
 | Dividend records | Every dividend NSE published is also at Upstox, with the same date and amount |
 | Dividend handling | No dividend was taken out of older prices |
-| Minute candles | Passes the same completeness rules as the same-day test, and goes back to January 2022 |
+| Minute candles | Passes the same completeness rules as the same-day test. Older minutes are looked at for one share only |
 | Index minutes | Nifty 500 complete for a full session and not frozen |
 | Holidays | Same dates as our calendar. 29 October 2027 may show as special hours, which is expected |
 | Publication times | By hand, see below |

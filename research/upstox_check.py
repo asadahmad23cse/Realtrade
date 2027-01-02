@@ -37,7 +37,7 @@ SAMPLE = ["RELIANCE", "HDFCBANK", "TCS", "CDSL", "KSB", "BHARTIARTL", "ETERNAL",
 # Users report that some of their large dividends were taken out of older prices.
 DIVIDEND_SAMPLE = ["POWERGRID", "COALINDIA", "ONGC", "BPCL", "HEROMOTOCO", "IOC", "TCS", "ITC", "RELIANCE", "HDFCBANK"]
 WINDOW = 5             # sessions compared on each side of an ex-date
-SMALL_DIVIDEND = 0.5   # rupees; below this, rounding hides the answer
+NSE_FILES_MAX_AGE = 30  # days; older files say nothing about how Upstox handles recent dividends
 OLD_MINUTES = date(2022, 1, 31)  # minute history is documented from January 2022
 PLAN = [
     ("time of day", "Run between 08:00 and 09:10 on a trading day, when the real daily command runs"),
@@ -124,94 +124,138 @@ def check_splits(api, keys: dict[str, str], actions: dict[str, list], today: dat
 
 def saved_nse(symbols: list[str], today: date) -> tuple[pd.DataFrame, pd.DataFrame]:
     """NSE's own unadjusted closes and stated actions, from files already on this computer. Nothing is downloaded."""
-    years = [y for y in range(OLD_MINUTES.year, today.year + 1) if (nse_history.CACHE / f"{y}.csv.gz").exists() and (nse_actions.CACHE / f"{y}.csv.gz").exists()]
-    if not years:
-        raise FileNotFoundError("no saved NSE files")
+    has = lambda y: (nse_history.CACHE / f"{y}.csv.gz").exists() and (nse_actions.CACHE / f"{y}.csv.gz").exists()
+    absent = [y for y in range(OLD_MINUTES.year, today.year) if not has(y)]
+    if absent:
+        raise PriceError(f"the saved NSE files lack {', '.join(map(str, absent))}")
+    years = [y for y in range(OLD_MINUTES.year, today.year + 1) if has(y)]  # early in a year, its own file may not exist yet
     daily = nse_history.load(years)
     daily = daily[daily["symbol"].isin(symbols)]
     actions = nse_actions.load(years)
     return daily.pivot_table(index="date", columns="symbol", values="close"), actions[actions["symbol"].isin(symbols)]
 
 
-def dividend_kind(theirs: pd.Series, official: pd.Series, actions: pd.DataFrame, ex_day: pd.Timestamp) -> str:
+def states_dividend(official: pd.DataFrame) -> pd.Series:
+    """Lines that announce a dividend, also when the amount can't be read from them."""
+    return (official["dividend"] > 0) | official["purpose"].str.contains(nse_actions._DIVIDEND, case=False)
+
+
+def coverage(verb: str, expected: int, verified: int, start: date, end: date, problems: list[str], unresolved: list[str], doubts: list[str] = ()) -> tuple[str, str]:
     """
-    What Upstox did with one dividend: kept, removed, different or unclear. `kept` is what the experiment needs.
+    One rule for both dividend checks. PASS needs every dividend NSE published in the period to be verified, for every share.
+
+    problems: proven wrong, so FAIL. unresolved: dividends nobody has verified. doubts: reasons the comparison itself is
+    incomplete. Either of these means REVIEW, never PASS, and each one is named.
+    """
+    missing = expected - verified
+    whole = not (missing or problems or unresolved or doubts) and expected > 0
+    text = f"{'VERIFIED' if whole else 'PARTIAL'}: {verified} of {expected} dividends {verb}, ex-dates {start} to {end}"
+    for title, rows in (("Problems", problems), ("Unresolved", unresolved), ("Limits", doubts)):
+        text += f". {title}: {len(rows)}" + (f" ({'; '.join(rows)})" if rows else "")
+    return ("fail" if problems else "pass" if whole else "review"), text
+
+
+def dividend_kind(theirs: pd.Series, official: pd.Series, actions: pd.DataFrame, ex_day: pd.Timestamp) -> tuple[str, str]:
+    """
+    What Upstox did with one dividend: kept, removed, different or unresolved, and why. `kept` is what the experiment needs.
 
     official holds NSE's prices as traded. After allowing for later splits, the gap between the two series must be
     the same on both sides of the ex-date. If older prices are lower by the dividend, it was taken out.
     """
-    both = pd.concat([theirs.rename("theirs"), official.rename("official")], axis=1).dropna()
-    before, after = both[both.index < ex_day].tail(WINDOW), both[both.index >= ex_day].head(WINDOW)
-    if len(before) < WINDOW or len(after) < WINDOW:
-        return "unclear"
-    near = actions[(actions["ex_date"] > before.index[0]) & (actions["ex_date"] <= after.index[-1])]
-    amount = near.loc[near["ex_date"] == ex_day, "dividend"].sum()
-    if len(near) != 1 or amount < SMALL_DIVIDEND or ((near["factor"] != 1) | (near["unclear"] > 0) | (near["scheme"] > 0)).any():
-        return "unclear"
-    later = actions[actions["ex_date"] > after.index[-1]]
+    days = official.dropna().index
+    if (days >= ex_day).sum() < WINDOW:
+        return "unresolved", "too recent"
+    if (days < ex_day).sum() < WINDOW:
+        return "unresolved", "too close to the start"
+    days = days[days < ex_day][-WINDOW:].append(days[days >= ex_day][:WINDOW])
+    both = pd.DataFrame({"theirs": theirs.reindex(days), "official": official[days]})
+    if both["theirs"].isna().any():
+        return "unresolved", "Upstox has no price on some of these days"
+    before, after = both[both.index < ex_day], both[both.index >= ex_day]
+    matters = actions[states_dividend(actions) | (actions["factor"] != 1) | (actions["unclear"] > 0) | (actions["scheme"] > 0)]
+    near = matters[(matters["ex_date"] > before.index[0]) & (matters["ex_date"] <= after.index[-1])]
+    if len(near) != 1 or ((near["factor"] != 1) | (near["unclear"] > 0) | (near["scheme"] > 0)).any():
+        return "unresolved", "another action within five sessions"
+    later = matters[matters["ex_date"] > after.index[-1]]
     if (later["unclear"] > 0).any():
-        return "unclear"
+        return "unresolved", "a later split has no ratio"
     shown = (after["theirs"] / after["official"]).median()
     scale = min((1.0, float(later["factor"].prod())), key=lambda s: abs(shown / s - 1))
     if abs(shown / scale - 1) > 0.2:
-        return "unclear"
+        return "unresolved", "price levels don't match NSE"
     gap = lambda side: (side["official"] - side["theirs"] / scale).median()
-    taken, allowed = gap(before) - gap(after), max(0.15 * amount, 0.05)
-    return "kept" if abs(taken) <= allowed else "removed" if abs(taken - amount) <= allowed else "different"
+    taken, amount, rounding = abs(gap(before) - gap(after)), float(near["dividend"].iloc[0]), 0.02 / scale
+    if amount == 0:  # NSE's line has no readable amount, but unchanged prices still show that nothing was taken out
+        return ("kept", "") if taken <= rounding else ("unresolved", "NSE states no amount")
+    allowed = max(0.15 * amount, rounding)
+    if amount <= 2 * allowed:
+        return "unresolved", "too small to see"
+    return ("kept" if taken <= allowed else "removed" if abs(taken - amount) <= allowed else "different"), ""
 
 
-def check_dividend_records(actions: dict[str, list], official: pd.DataFrame, newest: date) -> tuple[str, str]:
-    """A dividend missing at Upstox would silently lower a trade's return. Judged only from the first one Upstox lists."""
-    missing, unsure, matched = [], [], 0
+def expected_dividends(official: pd.DataFrame, name: str, start: date, end: date) -> pd.DataFrame:
+    mine = official[(official["symbol"] == name) & states_dividend(official)]
+    return mine[(mine["ex_date"] >= pd.Timestamp(start)) & (mine["ex_date"] <= pd.Timestamp(end))]
+
+
+def check_dividend_records(actions: dict[str, list], official: pd.DataFrame, newest: date, doubts: list[str] = ()) -> tuple[str, str]:
+    """
+    Every dividend NSE published must also be at Upstox, with the same amount: a missing one silently lowers a trade's return.
+
+    One missing after Upstox's first record for that share is a hole, so it fails. Earlier ones may only mean that
+    Upstox's record starts later. That is partial coverage and never passes.
+    """
+    problems, unresolved, notes, expected, matched = [], [], list(doubts), 0, 0
     for name, found in actions.items():
         theirs: dict[date, float] = {}
         for a in found:
             if a.kind == "dividend" and OLD_MINUTES <= a.ex_date <= newest:
                 theirs[a.ex_date] = theirs.get(a.ex_date, 0.0) + a.value
-        nse = official[official["symbol"] == name]
-        stated = nse[(nse["dividend"] > 0) | nse["purpose"].str.contains(nse_actions._DIVIDEND, case=False)]
-        ours = {row.ex_date.date(): row.dividend for row in stated.itertuples()}
-        if not theirs:
-            if ours:
-                missing.append(f"{name} has none at Upstox")
+        ours = {row.ex_date.date(): row for row in expected_dividends(official, name, OLD_MINUTES, newest).itertuples()}
+        expected += len(ours)
+        if not ours and not theirs:
+            notes.append(f"{name} has no dividend to compare")
+        elif not theirs:
+            problems.append(f"{name}: all {len(ours)} are missing at Upstox")
             continue
         for day in sorted(set(ours) | set(theirs)):
-            if day < min(theirs):
-                continue
             if day not in theirs:
-                missing.append(f"{name} {day} is missing at Upstox")
+                if day < min(theirs):
+                    unresolved.append(f"{name} {day} missing, before Upstox's first record")
+                else:
+                    problems.append(f"{name} {day} missing at Upstox")
             elif day not in ours:
-                unsure.append(f"{name} {day} is only at Upstox")
-            elif ours[day] == 0:
-                unsure.append(f"{name} {day}: NSE's line gives no amount")
-            elif abs(theirs[day] - ours[day]) > 0.005:
-                unsure.append(f"{name} {day}: amounts differ")
+                unresolved.append(f"{name} {day} only at Upstox")
+            elif ours[day].dividend == 0:
+                unresolved.append(f"{name} {day} has no readable amount in NSE's line \"{ours[day].purpose}\"")
+            elif abs(theirs[day] - ours[day].dividend) > 0.005:
+                unresolved.append(f"{name} {day} has another amount at Upstox")
             else:
                 matched += 1
-    text = "; ".join([f"{matched} dividends match NSE", *missing, *unsure])
-    return ("fail" if missing else "review" if unsure or not matched else "pass"), text
+    return coverage("match NSE", expected, matched, OLD_MINUTES, newest, problems, unresolved, notes)
 
 
-def check_dividends(api, keys: dict[str, str], closes: pd.DataFrame, official: pd.DataFrame) -> tuple[str, str]:
+def check_dividends(api, keys: dict[str, str], closes: pd.DataFrame, official: pd.DataFrame, doubts: list[str] = ()) -> tuple[str, str]:
     """The experiment adds dividends itself. If Upstox already took them out of older prices, they would count twice."""
-    found: dict[str, list[str]] = {"kept": [], "removed": [], "different": [], "unclear": []}
-    newest = closes.index.max()
+    problems, unresolved, notes, expected, kept = [], [], list(doubts), 0, 0
+    start, newest = max(OLD_MINUTES, closes.index.min().date()), closes.index.max().date()
     for name, key in keys.items():
-        mine = official[official["symbol"] == name]
-        if name not in closes or mine.empty:
+        due = expected_dividends(official, name, start, newest)
+        expected += len(due)
+        if name not in closes or due.empty:
+            notes.append(f"{name} has no {'price' if name not in closes else 'dividend'} in the NSE files")
+            unresolved += [f"{name} {day.date()} no NSE price" for day in due["ex_date"]]
             continue
-        theirs = api.candles(key, closes.index.min().date(), newest.date())["close"]
-        for day in mine.loc[mine["dividend"] >= SMALL_DIVIDEND, "ex_date"]:
-            if closes.index[0] < day <= newest:
-                found[dividend_kind(theirs, closes[name], mine, day)].append(f"{name} {day.date()}")
-    counts = ", ".join(f"{len(rows)} {kind}" for kind, rows in found.items())
-    text = f"{counts} (files end {newest.date()})"
-    for kind in ("removed", "different"):
-        if found[kind]:
-            text += f"; {kind}: {', '.join(found[kind])}"
-    if found["removed"]:
-        return "fail", text + ". These would be counted twice"
-    return ("pass" if found["kept"] and not found["different"] else "review"), text
+        theirs = api.candles(key, closes.index.min().date(), newest)["close"]
+        for day in due["ex_date"]:
+            kind, why = dividend_kind(theirs, closes[name], official[official["symbol"] == name], day)
+            if kind == "kept":
+                kept += 1
+            elif kind == "removed":
+                problems.append(f"{name} {day.date()} taken out, would count twice")
+            else:
+                unresolved.append(f"{name} {day.date()} {why or 'prices differ by another amount'}")
+    return coverage("left in older prices", expected, kept, start, newest, problems, unresolved, notes)
 
 
 def check_minutes(api, keys: dict[str, str], today: date) -> tuple[str, str]:
@@ -231,6 +275,7 @@ def check_minutes(api, keys: dict[str, str], today: date) -> tuple[str, str]:
         tried = [day - timedelta(days=back) for back in range(5)]
         if not any(len(api.minutes(key, d)) for d in tried):
             problems.append(f"{name}: no minutes near {day}")
+    notes.append(f"older minutes looked at for {name} only")
     return ("fail", "; ".join(problems)) if problems else ("pass", "; ".join(notes))
 
 
@@ -288,7 +333,10 @@ def run(api, get, symbols: list[str], now: datetime, nse=saved_nse) -> dict[str,
         kinds = [a.kind for found in actions.values() for a in found]
         unknown = [f"{name} {a.ex_date} {a.text}" for name, found in actions.items() for a in found if a.kind == "other"]
         text = f"{kinds.count('dividend')} dividends, {kinds.count('shares')} splits or bonuses; a person must check: {unknown}"
-        return ("review" if unknown or not kinds else "pass"), text
+        silent = [name for name, found in actions.items() if not found]
+        if silent:
+            text += f"; nothing listed for: {silent}"
+        return ("review" if unknown or silent or not kinds else "pass"), text
 
     record("time of day", lambda: check_time(now))
     record("shares", shares)
@@ -299,13 +347,18 @@ def run(api, get, symbols: list[str], now: datetime, nse=saved_nse) -> dict[str,
     record("split handling", lambda: check_splits(api, keys, actions, today))
     try:
         paying = {s: listed[s] for s in DIVIDEND_SAMPLE if s in listed}
-        closes, official = nse(list(paying), today)
-    except (OSError, ValueError) as exc:
+        closes, official = nse(DIVIDEND_SAMPLE, today)
+    except (PriceError, OSError, ValueError) as exc:
+        why = str(exc) if isinstance(exc, PriceError) else type(exc).__name__
         for name in ("dividend records", "dividend handling"):
-            results[name] = {"status": "review", "detail": f"Needs the saved NSE price files ({type(exc).__name__}). Don't register without this check"}
+            results[name] = {"status": "review", "detail": f"NOT VERIFIED: needs the saved NSE price files ({why}). Don't register without this check"}
     else:
-        record("dividend records", lambda: check_dividend_records({name: api.actions(key) for name, key in paying.items()}, official, closes.index.max().date()))
-        record("dividend handling", lambda: check_dividends(api, paying, closes, official))
+        newest = closes.index.max().date()
+        doubts = [f"{s} isn't listed at Upstox" for s in DIVIDEND_SAMPLE if s not in listed]
+        if (today - newest).days > NSE_FILES_MAX_AGE:
+            doubts.append(f"NSE files are {(today - newest).days} days old")
+        record("dividend records", lambda: check_dividend_records({name: api.actions(key) for name, key in paying.items()}, official, newest, doubts))
+        record("dividend handling", lambda: check_dividends(api, paying, closes, official, doubts))
     record("minute candles", lambda: check_minutes(api, keys, today))
     record("index minutes", lambda: check_index(api, today))
     record("holidays", lambda: check_holidays(get("https://api.upstox.com/v2/market/holidays"), today.year))
